@@ -1,6 +1,32 @@
-# Export Genie v23.4 beta 2 - What's New
+# Export Genie v23.4 beta 3 - What's New
 
 Everything added since v22, from v23 up to this beta.
+
+---
+
+## New in v23.4 beta 3
+
+### Bypass Clipping Plane Ctrl
+
+The Playblast Settings tab has a new checkbox: **Bypass Clipping Plane
+Ctrl**. It's off by default, and it's saved in your presets.
+
+When you tick it, the near and far clipping planes are yours:
+
+- Export Genie doesn't change them for the export or for any playblast
+  or preview. Your camera's values are what you get.
+- The exported `.ma` camera still ships locked, but its near and far clip
+  stay unlocked.
+- The QC camera that Export Genie builds for you still sets its own far
+  clip. It's not your camera and it doesn't ship.
+
+Two things to watch for when it's on:
+
+- The plate still moves behind your geo, but it stops just short of your
+  far clip so it doesn't disappear. If your far clip is closer than the
+  geo, the plate can end up in front of some of it.
+- Anything past your far clip gets clipped, so geo, the sky dome or the
+  Array Cam grid can go missing from the movies.
 
 ---
 

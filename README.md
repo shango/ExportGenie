@@ -168,11 +168,11 @@ Each tab has a collapsible **Viewport Settings** section:
 - **HUD Overlay** - Frame number and focal length burned into every frame
 - **Anti-Aliasing 16x** - Higher quality, more GPU memory
 - **Use Current Viewport Settings** - Renders exactly what your viewport shows
-- **Far Clip** slider - Adjustable camera far clip (default 800,000)
+- **Bypass Clipping Plane Ctrl** - Leaves the camera's near and far clip to you: not changed for exports or playblasts, and not locked in the .ma (off by default)
 
 ### Playblast Overrides
 
-Unless "Use Current Viewport Settings" is enabled, every playblast automatically hides the grid, enables backface culling, extends far clip, disables 2D pan/zoom, clears selection, and configures color management.
+Unless "Use Current Viewport Settings" is enabled, every playblast automatically hides the grid, enables backface culling, extends far clip (unless Bypass Clipping Plane Ctrl is on), disables 2D pan/zoom, clears selection, and configures color management.
 
 Matchmove and Face Track playblasts also isolate assigned geo, force display layers visible, enable smooth shading, and turn on motion blur.
 

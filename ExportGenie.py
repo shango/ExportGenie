@@ -56,7 +56,7 @@ from maya.OpenMayaUI import MQtUtil
 # Constants
 # ---------------------------------------------------------------------------
 TOOL_NAME = "ExportGenie"
-TOOL_VERSION = "v23.4_beta-2"
+TOOL_VERSION = "v23.4_beta-3"
 WINDOW_NAME = "multiExportWindow"
 WORKSPACE_CONTROL_NAME = "exportGenieWorkspaceControl"
 SHELF_BUTTON_LABEL = "ExportGenie"
@@ -202,6 +202,10 @@ PLAYBLAST_FAR_MARGIN = 10.0        # extra headroom past the farthest object
                                    # so it never sits on the far plane
 PLAYBLAST_FAR_FALLBACK = 800000.0  # used only when the camera has no fitted
                                    # far clip (e.g. no geo configured)
+# With Bypass Clipping Plane Ctrl on, the far clip is the artist's, so the
+# plate can only go this fraction of the way to it. A plate past the far
+# plane is clipped away and vanishes from the playblast.
+BYPASS_PLATE_FAR_RATIO = 0.99
 
 # Tab identifiers
 TAB_CAMERA_TRACK = "camera_track"
@@ -794,8 +798,11 @@ def create_qc_crown_from_mesh(name="QC_head", pad=1.25,
 class Exporter(object):
     """Handles exporting to each format."""
 
-    def __init__(self, log_callback):
+    def __init__(self, log_callback, keep_clip=False):
         self.log = log_callback
+        # Bypass Clipping Plane Ctrl: never write, or lock, the near and
+        # far clip of the artist's cameras.
+        self.keep_clip = keep_clip
         # One-shot latch so an unrecognized scene time unit is
         # reported once per export, not once per _get_fps() call.
         self._fps_warned = False
@@ -2329,7 +2336,7 @@ class Exporter(object):
     )
 
     @staticmethod
-    def _lock_camera_attrs(camera):
+    def _lock_camera_attrs(camera, keep_clip=False):
         """Lock the camera's keyable attributes plus its lens
         intrinsics.  Returns the number of plugs locked.
 
@@ -2347,6 +2354,9 @@ class Exporter(object):
         Alembic, USD and OBJ have no notion of a locked attribute.
         Plugs already locked in the source scene are left alone so the
         undo that follows the export restores the original state.
+
+        keep_clip leaves the near and far clip free (Bypass Clipping
+        Plane Ctrl).
         """
         nodes = [camera]
         nodes.extend(cmds.listRelatives(
@@ -2357,6 +2367,8 @@ class Exporter(object):
             if cmds.nodeType(node) == "camera":
                 attrs.extend(Exporter._CAM_LENS_ATTRS)
             for attr in attrs:
+                if keep_clip and attr in ("nearClipPlane", "farClipPlane"):
+                    continue
                 plug = "{}.{}".format(node, attr)
                 try:
                     if cmds.getAttr(plug, lock=True):
@@ -2496,7 +2508,8 @@ class Exporter(object):
             # this export writes has been set.  Rolled back with the
             # rest of the undo chunk, so the live scene is untouched.
             if camera and cmds.objExists(camera):
-                n_locked = Exporter._lock_camera_attrs(camera)
+                n_locked = Exporter._lock_camera_attrs(
+                    camera, keep_clip=self.keep_clip)
                 self._trace(
                     "MA: locked {} camera attribute(s) on "
                     "'{}'.".format(n_locked, camera))
@@ -5327,14 +5340,15 @@ class Exporter(object):
                             cam_shapes[0] + ".panZoomEnabled", False)
                     except Exception:
                         pass
-                    try:
-                        original_far_clip = cmds.getAttr(
-                            cam_shapes[0] + ".farClipPlane")
-                        cmds.setAttr(
-                            cam_shapes[0] + ".farClipPlane",
-                            far_clip)
-                    except Exception:
-                        pass
+                    if not self.keep_clip:
+                        try:
+                            original_far_clip = cmds.getAttr(
+                                cam_shapes[0] + ".farClipPlane")
+                            cmds.setAttr(
+                                cam_shapes[0] + ".farClipPlane",
+                                far_clip)
+                        except Exception:
+                            pass
 
             # Hide the grid for all QC renders.
             original_grid = None
@@ -7946,7 +7960,8 @@ class Exporter(object):
                 # The artist's own persp framing IS the shot here, so the
                 # transform is left completely alone. Only the far clip is
                 # pushed out, so the ground plane built below cannot be
-                # clipped away; restored in the finally.
+                # clipped away; restored in the finally. Not even that
+                # with keep_clip: persp is the artist's camera too.
                 wit_cam = "persp"
                 self.log(
                     "QC playblast using the persp camera  -- automatic "
@@ -7957,7 +7972,8 @@ class Exporter(object):
                 try:
                     attr = persp_shape + ".farClipPlane"
                     saved = cmds.getAttr(attr)
-                    if saved < framing["far_clip"]:
+                    if (saved < framing["far_clip"]
+                            and not self.keep_clip):
                         cmds.setAttr(attr, framing["far_clip"])
                         far_clip_attr, original_far_clip = attr, saved
                 except Exception:
@@ -8305,9 +8321,19 @@ class Exporter(object):
             for cs in cam_shapes:
                 image_planes += cmds.listConnections(
                     cs + ".imagePlane", type="imagePlane") or []
-            pushes = ([(ip + ".depth", reach * 1.05) for ip in image_planes]
-                      + [(cs + ".farClipPlane", reach * 1.1)
-                         for cs in cam_shapes])
+            if self.keep_clip:
+                # The far clip stays put, so the plate stops short of it.
+                # Whatever is past the artist's far clip is clipped.
+                far = max(cmds.getAttr(cs + ".farClipPlane")
+                          for cs in cam_shapes)
+                pushes = [(ip + ".depth",
+                           min(reach * 1.05, far * BYPASS_PLATE_FAR_RATIO))
+                          for ip in image_planes]
+            else:
+                pushes = ([(ip + ".depth", reach * 1.05)
+                           for ip in image_planes]
+                          + [(cs + ".farClipPlane", reach * 1.1)
+                             for cs in cam_shapes])
             for attr, value in pushes:
                 try:
                     saved = cmds.getAttr(attr)
@@ -9033,11 +9059,16 @@ class Exporter(object):
             for cam in cameras}
 
     @staticmethod
-    def apply_camera_far_for_scene(camera, far_value, log_fn=None):
+    def apply_camera_far_for_scene(camera, far_value, log_fn=None,
+                                   keep_clip=False):
         """Set each attached imagePlane.depth to `far_value` (just
         beyond the farthest object) and camera.farClipPlane to
         `far_value + 1.0` (2 units beyond the farthest object, given
         the +1 padding baked into `far_value`). No-op on empty inputs.
+
+        With ``keep_clip`` (Bypass Clipping Plane Ctrl) farClipPlane is
+        not written, and the plate stops short of it so it is not
+        clipped away.
 
         Both attributes are temporarily unlocked if the scene ships them
         locked (SynthEyes does) and re-locked afterwards.
@@ -9062,39 +9093,51 @@ class Exporter(object):
         for cs in cam_shapes:
             # ---- farClipPlane ----
             fcp_attr = cs + ".farClipPlane"
-            try:
-                fcp_locked = cmds.getAttr(fcp_attr, lock=True)
-            except Exception:
-                fcp_locked = False
-            # Temporarily unlock far clip so SynthEyes-exported locks
-            # don't prevent the auto-fit from pushing the frustum
-            # behind the geo. We re-lock to the original state once
-            # the write lands.
-            if fcp_locked:
+            if keep_clip:
+                clip_value = cmds.getAttr(fcp_attr)
+                depth_value = min(
+                    float(far_value), clip_value * BYPASS_PLATE_FAR_RATIO)
+                if log_fn and depth_value < float(far_value):
+                    log_fn(
+                        "Clipping plane bypass {}: far clip {:.1f} is "
+                        "short of the {:.1f} the plate needs; plate held "
+                        "at {:.1f}.".format(
+                            camera, clip_value, float(far_value),
+                            depth_value))
+            else:
                 try:
-                    cmds.setAttr(fcp_attr, lock=False)
-                    if log_fn:
-                        log_fn(
-                            "Auto-fit apply {}: {} was LOCKED; "
-                            "temporarily unlocking to update.".format(
-                                camera, fcp_attr))
+                    fcp_locked = cmds.getAttr(fcp_attr, lock=True)
+                except Exception:
+                    fcp_locked = False
+                # Temporarily unlock far clip so SynthEyes-exported locks
+                # don't prevent the auto-fit from pushing the frustum
+                # behind the geo. We re-lock to the original state once
+                # the write lands.
+                if fcp_locked:
+                    try:
+                        cmds.setAttr(fcp_attr, lock=False)
+                        if log_fn:
+                            log_fn(
+                                "Auto-fit apply {}: {} was LOCKED; "
+                                "temporarily unlocking to update.".format(
+                                    camera, fcp_attr))
+                    except Exception as exc:
+                        if log_fn:
+                            log_fn(
+                                "Auto-fit apply {}: failed to unlock {}: "
+                                "{}".format(camera, fcp_attr, exc))
+                try:
+                    cmds.setAttr(fcp_attr, clip_value)
                 except Exception as exc:
                     if log_fn:
                         log_fn(
-                            "Auto-fit apply {}: failed to unlock {}: "
+                            "Auto-fit apply {}: setAttr {} failed: "
                             "{}".format(camera, fcp_attr, exc))
-            try:
-                cmds.setAttr(fcp_attr, clip_value)
-            except Exception as exc:
-                if log_fn:
-                    log_fn(
-                        "Auto-fit apply {}: setAttr {} failed: "
-                        "{}".format(camera, fcp_attr, exc))
-            if fcp_locked:
-                try:
-                    cmds.setAttr(fcp_attr, lock=True)
-                except Exception:
-                    pass
+                if fcp_locked:
+                    try:
+                        cmds.setAttr(fcp_attr, lock=True)
+                    except Exception:
+                        pass
 
             # ---- image planes ----
             try:
@@ -12172,6 +12215,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         ("pb_motion_blur_cb", "check"),
         ("pb_wireframe_overlay_cb", "check"),
         ("pb_auto_qc_cam_cb", "check"),
+        ("pb_bypass_clip_cb", "check"),
         ("pb_wireframe_opacity_spin", "spin"),
         ("pb_wireframe_color_btn", "color"),
         ("pb_checker_color_btn", "color"),
@@ -12233,6 +12277,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         self.pb_motion_blur_cb = None
         self.pb_hud_overlay_cb = None
         self.pb_auto_qc_cam_cb = None
+        self.pb_bypass_clip_cb = None
         self.pb_checker_color_btn = None
         self.pb_checker_scale_spin = None
         self.pb_checker_opacity_spin = None
@@ -12956,7 +13001,17 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
 
         # The camera far clip is auto-fit a few units beyond the farthest
         # object (geo, camera path and any sky dome), so there is no UI
-        # control for it -- see _playblast_far_clip.
+        # value for it -- see _playblast_far_clip. The only control is
+        # turning the tool's handling off altogether.
+        self.pb_bypass_clip_cb = QCheckBox("  Bypass Clipping Plane Ctrl")
+        self.pb_bypass_clip_cb.setToolTip(
+            "Export Genie leaves the near and far clipping planes alone:\n"
+            "your camera's values are used for the playblasts and written\n"
+            "to every export, and the .ma does not lock them.\n\n"
+            "The plate still sits behind the geo, but never past your far\n"
+            "clip. Anything beyond your far clip is clipped, so geo, the\n"
+            "sky dome or the Array Cam grid can disappear from the movies.")
+        gen_layout.addWidget(self.pb_bypass_clip_cb)
 
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.HLine)
@@ -13215,6 +13270,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         self.pb_motion_blur_cb.setChecked(True)
         self.pb_wireframe_overlay_cb.setChecked(True)
         self.pb_auto_qc_cam_cb.setChecked(True)
+        self.pb_bypass_clip_cb.setChecked(False)
         self.pb_wireframe_opacity_spin.setValue(50)
         self.pb_wireframe_color_btn._color = (0.6, 0.1, 0.1)
         self._update_color_button(self.pb_wireframe_color_btn)
@@ -14178,7 +14234,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             if far is None:
                 continue
             Exporter.apply_camera_far_for_scene(
-                cam, far, log_fn=self._log)
+                cam, far, log_fn=self._log,
+                keep_clip=self.pb_bypass_clip_cb.isChecked())
             if far > max_far:
                 max_far = far
         return max_far if max_far > 0 else None
@@ -14334,7 +14391,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             Exporter.apply_camera_far_for_scene(
                 camera,
                 max(bounds["plate_depth"], dome_far + 1.0),
-                log_fn=self._log)
+                log_fn=self._log,
+                keep_clip=self.pb_bypass_clip_cb.isChecked())
         except Exception as exc:
             self._log("Sky dome build failed; skipping it. See "
                       "Script Editor.")
@@ -15253,7 +15311,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     [camera], autofit_geo, frame, frame)
             pb_kwargs["far_clip"] = self._playblast_far_clip(camera)
 
-            exporter = Exporter(self._log)
+            exporter = Exporter(
+                self._log, keep_clip=self.pb_bypass_clip_cb.isChecked())
             result = exporter.export_playblast(
                 tmp_file, camera, frame, frame, **pb_kwargs)
         except Exception as e:
@@ -15377,7 +15436,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
 
         self._log("Exporting to: {}".format(main_dir))
 
-        exporter = Exporter(self._log)
+        exporter = Exporter(
+            self._log, keep_clip=self.pb_bypass_clip_cb.isChecked())
         results = {}
         all_paths = {}
 
@@ -15995,7 +16055,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             paths.get("ma", paths.get("fbx", "")))
         self._log("Exporting to: {}".format(dir_path))
 
-        exporter = Exporter(self._log)
+        exporter = Exporter(
+            self._log, keep_clip=self.pb_bypass_clip_cb.isChecked())
         results = {}
 
         total_formats = sum([do_ma, do_fbx, do_abc, do_usd, do_mov])
@@ -16466,7 +16527,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             paths.get("ma", paths.get("fbx", "")))
         self._log("Exporting to: {}".format(dir_path))
 
-        exporter = Exporter(self._log)
+        exporter = Exporter(
+            self._log, keep_clip=self.pb_bypass_clip_cb.isChecked())
         results = {}
 
         total_formats = sum([do_ma, do_fbx, do_abc, do_usd, do_mov])
