@@ -56,7 +56,7 @@ from maya.OpenMayaUI import MQtUtil
 # Constants
 # ---------------------------------------------------------------------------
 TOOL_NAME = "ExportGenie"
-TOOL_VERSION = "v24.1"
+TOOL_VERSION = "v25_beta-1"
 WINDOW_NAME = "multiExportWindow"
 WORKSPACE_CONTROL_NAME = "exportGenieWorkspaceControl"
 SHELF_BUTTON_LABEL = "ExportGenie"
@@ -826,7 +826,10 @@ class Exporter(object):
                 _r = subprocess.run(
                     [ffmpeg_path, "-version"],
                     stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=5)
+                    capture_output=True, text=True, timeout=5,
+                    encoding="utf-8", errors="replace",
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0))
                 first_line = _r.stdout.split("\n")[0].strip()
                 ffmpeg_ver = first_line or ffmpeg_path
             except Exception:
@@ -1035,6 +1038,7 @@ class Exporter(object):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8", errors="replace",
                 timeout=10,
                 creationflags=getattr(
                     subprocess, "CREATE_NO_WINDOW", 0),
@@ -1082,7 +1086,7 @@ class Exporter(object):
                     # escaping issues with fontfile paths.
                     fd, script_path = _tf.mkstemp(
                         suffix=".txt", prefix="ffmpeg_filter_")
-                    with os.fdopen(fd, "w") as fh:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
                         fh.write(filter_complex)
                     fc_args = ["-filter_complex_script",
                                script_path]
@@ -1104,6 +1108,7 @@ class Exporter(object):
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8", errors="replace",
                 timeout=timeout,
                 creationflags=getattr(
                     subprocess, "CREATE_NO_WINDOW", 0),
@@ -1357,10 +1362,15 @@ class Exporter(object):
                 unreadable, or blank.
         """
         try:
-            with open(cls._username_file_path(), "r") as fh:
-                return fh.read().strip()
+            with open(cls._username_file_path(), "rb") as fh:
+                raw = fh.read()
         except (IOError, OSError):
             return ""
+        # Written as UTF-8 since v25; older Windows builds wrote cp1252.
+        try:
+            return raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return raw.decode("cp1252", "replace").strip()
 
     @classmethod
     def _set_username(cls, name):
@@ -1370,9 +1380,10 @@ class Exporter(object):
             name: Username string; surrounding whitespace is stripped.
         """
         try:
-            with open(cls._username_file_path(), "w") as fh:
+            with open(cls._username_file_path(), "w",
+                      encoding="utf-8") as fh:
                 fh.write((name or "").strip())
-        except (IOError, OSError) as exc:
+        except (IOError, OSError, UnicodeError) as exc:
             sys.stderr.write("Could not save username: {}\n".format(exc))
 
     # Maya's Attribute Editor "Notes" field is stored in a dynamic
@@ -1413,7 +1424,7 @@ class Exporter(object):
         found = []
         for label in cls._RIG_NOTE_LABELS:
             match = re.search(
-                r"^[ \t]*{}[ \t]*:[ \t]*(.+?)[ \t]*$".format(label),
+                r"^[ \t]*{}[ \t]*:[ \t]*(.+?)[ \t\r]*$".format(label),
                 notes or "", re.IGNORECASE | re.MULTILINE)
             if match:
                 found.append("{}: {}".format(label, match.group(1)))
@@ -1439,6 +1450,23 @@ class Exporter(object):
                 continue
             lines.extend(cls._parse_rig_notes(cls._node_notes(root)))
         return lines
+
+    @staticmethod
+    def _drawtext_text_opt(text):
+        """Return a drawtext ``text=...:expansion=none`` option pair that
+        burns ``text`` exactly as given.
+
+        The value passes two ffmpeg parsers: the filtergraph parser
+        (special: backslash ' [ ] , ;) and then the filter-option parser
+        (special: backslash ' :). Escaping for both, unquoted, is the
+        documented way to pass arbitrary text; a quoted value cannot hold
+        an apostrophe. expansion=none stops drawtext reading % and
+        backslash as expansion syntax.
+        """
+        opt = "".join("\\" + c if c in "\\':" else c for c in text)
+        graph = "".join(
+            "\\" + c if c in "\\'[],;" else c for c in opt)
+        return "text={}:expansion=none".format(graph)
 
     def _build_hud_drawtext(self, start_frame, focal_lengths=None,
                             resolution=None, plate_name=None,
@@ -1509,8 +1537,7 @@ class Exporter(object):
             parts.append("{:g} fps".format(fps))
             parts.append("{} {}".format(TOOL_NAME, TOOL_VERSION))
             parts.append(now_str)
-            # Escape colons for ffmpeg drawtext syntax
-            return "   ".join(parts).replace(":", "\\:")
+            return "   ".join(parts)
 
         # Group the per-frame focal lengths into runs of equal value
         # (rounded to the burned-in 0.1mm precision) so a static lens
@@ -1552,18 +1579,15 @@ class Exporter(object):
         meta_dts = []
         for focal_length, first, last in runs:
             meta_dt = (
-                "drawtext={opts}:text='{text}'"
+                "drawtext={opts}:{text}"
                 ":x=w-tw-30:y=h-th-30"
-            ).format(opts=font_opts, text=meta_text(focal_length))
+            ).format(opts=font_opts,
+                     text=self._drawtext_text_opt(
+                         meta_text(focal_length)))
             if len(runs) > 1:
                 meta_dt += ":enable='between(n,{},{})'".format(first, last)
             meta_dts.append(meta_dt)
         meta_dt = ",".join(meta_dts)
-
-        def escape(text):
-            """Escape ffmpeg drawtext metachars in burn-in text."""
-            return text.replace("\\", "\\\\").replace(
-                ":", "\\:").replace("'", "\\'").replace("%", "\\%")
 
         # Top-left: plate name + artist username. The username is read
         # from username.txt at render time so it reflects the latest
@@ -1578,16 +1602,17 @@ class Exporter(object):
             )
         if top_left:
             plate_dt = (
-                "drawtext={opts}:text='{text}':x=30:y=30"
-            ).format(opts=font_opts, text=escape(top_left))
+                "drawtext={opts}:{text}:x=30:y=30"
+            ).format(opts=font_opts,
+                     text=self._drawtext_text_opt(top_left))
 
         # Top-right: rig name / version from the rig roots' Notes,
         # stacked one line per entry. Each line is right-aligned on its
         # own width so the block stays flush with the frame edge.
         rig_dts = [
             (
-                "drawtext={opts}:text='{text}':x=w-tw-30:y={y}"
-            ).format(opts=font_opts, text=escape(line),
+                "drawtext={opts}:{text}:x=w-tw-30:y={y}"
+            ).format(opts=font_opts, text=self._drawtext_text_opt(line),
                      y=30 + i * HUD_LINE_SPACING)
             for i, line in enumerate(rig_lines or [])
         ]
@@ -1643,20 +1668,17 @@ class Exporter(object):
             ":text='%{{eif\\:n+{start}\\:d\\:4}}'"
             ":x=w-tw-30:y=h-th-30"
         ).format(opts=opts, start=start)
-        # Escape ffmpeg drawtext metachars (matches _build_hud_drawtext).
-        def escape(text):
-            return text.replace("\\", "\\\\").replace(
-                ":", "\\:").replace("'", "\\'").replace("%", "\\%")
-
         parts = []
         if shot_name:
             parts.append(
-                "drawtext={opts}:text='{text}':x=30:y=30".format(
-                    opts=build_opts(48), text=escape(shot_name)))
+                "drawtext={opts}:{text}:x=30:y=30".format(
+                    opts=build_opts(48),
+                    text=self._drawtext_text_opt(shot_name)))
         if warn_text:
             parts.append(
-                "drawtext={opts}:text='{text}':x=w-tw-30:y=30".format(
-                    opts=build_opts(32, "red"), text=escape(warn_text)))
+                "drawtext={opts}:{text}:x=w-tw-30:y=30".format(
+                    opts=build_opts(32, "red"),
+                    text=self._drawtext_text_opt(warn_text)))
         parts.append(frame_dt)
         return ",".join(parts)
 
@@ -1714,6 +1736,10 @@ class Exporter(object):
         pad_filter = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
 
         vf_script = None
+        if (show_hud or frame_overlay) and not self._has_drawtext():
+            self.log(
+                "Burn-ins skipped: this ffmpeg build has no "
+                "drawtext filter. The movie has no HUD text.")
         if show_hud and self._has_drawtext():
             hud_filters = self._build_hud_drawtext(
                 start_frame, focal_lengths, resolution=resolution,
@@ -1747,7 +1773,7 @@ class Exporter(object):
                 fd, script_path = _tf.mkstemp(
                     suffix=".txt", prefix="ffmpeg_vf_")
                 try:
-                    with os.fdopen(fd, "w") as fh:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
                         fh.write(vf_script)
                     cmd.extend([
                         "-filter_script:v", script_path,
@@ -1760,6 +1786,7 @@ class Exporter(object):
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8", errors="replace",
                         timeout=timeout,
                         creationflags=getattr(
                             subprocess,
@@ -1781,6 +1808,7 @@ class Exporter(object):
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8", errors="replace",
                     timeout=timeout,
                     creationflags=getattr(
                         subprocess,
@@ -1950,6 +1978,10 @@ class Exporter(object):
                 "{prev}[crown_rgba]overlay=format=auto[out]"
             ).format(idx=crown_idx, prev=prev_stage)
 
+        if show_hud and not self._has_drawtext():
+            self.log(
+                "Burn-ins skipped: this ffmpeg build has no "
+                "drawtext filter. The movie has no HUD text.")
         if show_hud and self._has_drawtext():
             hud_chain = self._build_hud_drawtext(
                 start_frame, focal_lengths, resolution=resolution,
@@ -6955,7 +6987,7 @@ class Exporter(object):
                                     suffix=".txt",
                                     prefix="ffmpeg_vf_")
                                 try:
-                                    with os.fdopen(fd, "w") as fh:
+                                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
                                         fh.write(hud_filters)
                                     cmd.extend([
                                         "-filter_script:v", sp])
@@ -11453,7 +11485,7 @@ class Exporter(object):
                 for rfn in self._NK_3DE_PRE_REDISTORT_REFORMATS:
                     reformat_dims_by_block_name[rfn] = raw_plate_dims
 
-            with open(template_path, "r") as f:
+            with open(template_path, "r", encoding="utf-8") as f:
                 lines = f.read().splitlines()
 
             # Top-level node block: NodeType { at column 0, ending } at col 0.
@@ -11564,7 +11596,7 @@ class Exporter(object):
                     exc=mk_e)
                 return False
             try:
-                with open(file_path, "w") as f:
+                with open(file_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(out_lines))
                     f.write("\n")
             except Exception as wr_e:
