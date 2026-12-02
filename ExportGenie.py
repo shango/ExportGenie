@@ -17960,7 +17960,6 @@ def _launch_inner():
 
 def _restore_ui():
     """Called by workspaceControl uiScript to (re)build UI contents."""
-    global _ui_instance
     import importlib
     sys.modules.pop("ExportGenie", None)
     importlib.invalidate_caches()
@@ -17984,13 +17983,20 @@ def _restore_ui():
         sys.modules["ExportGenie"] = _self_mod
         spec.loader.exec_module(_self_mod)
     else:
+        # sys.modules entry was popped above, so this import already
+        # executes the module fresh; a reload() here ran it twice.
         import ExportGenie as _self_mod
-        importlib.reload(_self_mod)
+    _self_mod._restore_ui_inner()
+
+
+def _restore_ui_inner():
+    """Build the UI from THIS module's globals (called on the freshly
+    loaded module by _restore_ui, so no class or global is stale)."""
+    global _ui_instance
     cmds.workspaceControl(
         WORKSPACE_CONTROL_NAME, edit=True,
-        label="Export Genie  {}".format(_self_mod.TOOL_VERSION))
-    _self_mod._ui_instance = ExportGenieWidget()
-    _ui_instance = _self_mod._ui_instance
+        label="Export Genie  {}".format(TOOL_VERSION))
+    _ui_instance = ExportGenieWidget()
 
     # Reparent into existing workspace control
     ptr = MQtUtil.findControl(WORKSPACE_CONTROL_NAME)
@@ -18045,11 +18051,22 @@ def _create_shelf_button():
         top_shelf, query=True, selectTab=True
     )
 
-    # Remove existing button to avoid duplicates (current + legacy names)
+    # Remove existing buttons to avoid duplicates (current + legacy
+    # names) from EVERY shelf, not just the active one, so installing
+    # with a different shelf selected does not leave a second button.
     _legacy_labels = {SHELF_BUTTON_LABEL, "Export_Genie"}
-    existing = cmds.shelfLayout(
-        current_shelf, query=True, childArray=True
-    ) or []
+    existing = []
+    for shelf in cmds.shelfTabLayout(
+            top_shelf, query=True, childArray=True) or []:
+        try:
+            shelf_path = cmds.shelfLayout(
+                shelf, query=True, fullPathName=True)
+            existing.extend(
+                shelf_path + "|" + child
+                for child in cmds.shelfLayout(
+                    shelf_path, query=True, childArray=True) or [])
+        except Exception:
+            pass
     for btn in existing:
         try:
             if cmds.shelfButton(btn, query=True, exists=True):
@@ -18110,7 +18127,16 @@ def install():
     splash.adjustSize()
     splash.show()
     QApplication.processEvents()
+    try:
+        _install_with_splash(splash)
+    finally:
+        # Also closed in the body before the result dialog; this covers
+        # an exception partway through the install.
+        splash.close()
 
+
+def _install_with_splash(splash):
+    """Body of install(), run while the splash dialog is showing."""
     # Resolve source file  -- if __file__ points into __pycache__
     # (stale bytecache), walk up to the actual .py location.
     source_file = os.path.abspath(__file__)
