@@ -1223,8 +1223,14 @@ class Exporter(object):
                         entry = f.read(12)
                         if len(entry) < 12:
                             break
-                        tag = struct.unpack(fmt + 'H', entry[:2])[0]
-                        val = struct.unpack(fmt + 'I', entry[8:12])[0]
+                        tag, typ = struct.unpack(fmt + 'HH', entry[:4])
+                        # A SHORT (type 3) sits in the first two bytes
+                        # of the value field; reading four bytes is
+                        # only right for little-endian files.
+                        if typ == 3:
+                            val = struct.unpack(fmt + 'H', entry[8:10])[0]
+                        else:
+                            val = struct.unpack(fmt + 'I', entry[8:12])[0]
                         if tag == 256:
                             w = val
                         elif tag == 257:
@@ -1290,10 +1296,8 @@ class Exporter(object):
                         Exporter, "_plate_res_cache", None)
                     if cache is None:
                         cache = Exporter._plate_res_cache = {}
-                    if img_path in cache:
-                        if cache[img_path]:
-                            return cache[img_path]
-                        continue
+                    if cache.get(img_path):
+                        return cache[img_path]
                     # Resolve frame tokens (e.g. image.####.exr)
                     # to find an actual file on disk.
                     resolved = Exporter._resolve_image_sequence_path(
@@ -1301,8 +1305,11 @@ class Exporter(object):
                     res = None
                     if resolved and os.path.isfile(resolved):
                         res = Exporter._get_image_resolution(resolved)
-                    cache[img_path] = res
                     if res:
+                        # Only successes are cached: a plate that is
+                        # missing now may be copied in later this
+                        # session.
+                        cache[img_path] = res
                         return res
                 except Exception:
                     pass
@@ -1318,14 +1325,15 @@ class Exporter(object):
         tokens.
         """
         import glob as _glob
-        # Replace Maya #### tokens and <f>/<F> tags with a * glob
-        resolved = img_path
-        if '#' in resolved:
-            resolved = re.sub(r'#+', '*', resolved)
-        if '<' in resolved:
-            resolved = re.sub(r'<[fF]\d*>', '*', resolved)
-        if '*' not in resolved:
+        # Replace Maya #### tokens and <f>/<F> tags with a * glob; the
+        # rest is escaped, so a "[" or "*" in a folder or file name is
+        # matched literally rather than as a glob pattern.
+        parts = re.split(r'(#+|<[fF]\d*>)', img_path)
+        if len(parts) == 1:
             return img_path  # already a concrete path
+        resolved = "".join(
+            "*" if i % 2 else _glob.escape(part)
+            for i, part in enumerate(parts))
         matches = _glob.glob(resolved)
         return min(matches) if matches else None
 
@@ -2198,8 +2206,10 @@ class Exporter(object):
         Handles three categories:
         1. Nodes from known third-party renderer plugins (Arnold, V-Ray,
            RenderMan, Redshift, etc.)  -- matched by plugin name.
-        2. Nodes from any plugin installed outside the Maya application
-           directory  -- caught by comparing the plugin path to MAYA_LOCATION.
+        2. Nodes from any plugin installed outside Autodesk's install
+           folder (the parent of MAYA_LOCATION). Autodesk ships Bifrost
+           and Maya USD beside Maya, not inside it; comparing against
+           MAYA_LOCATION alone stripped their nodes from every .ma.
         3. Unknown / unknownDag nodes  -- left behind when the originating
            plugin is not loaded on this machine.
 
@@ -2210,6 +2220,7 @@ class Exporter(object):
             "MAYA_LOCATION",
             os.path.dirname(os.path.dirname(sys.executable)))
         maya_location = os.path.normcase(os.path.normpath(maya_location))
+        autodesk_root = os.path.dirname(maya_location) + os.sep
 
         plugins_in_use = cmds.pluginInfo(
             query=True, pluginsInUse=True) or []
@@ -2223,7 +2234,7 @@ class Exporter(object):
                     ppath = cmds.pluginInfo(
                         plugin, query=True, path=True) or ""
                     ppath = os.path.normcase(os.path.normpath(ppath))
-                    if not ppath.startswith(maya_location):
+                    if not ppath.startswith(autodesk_root):
                         is_thirdparty = True
                 except Exception:
                     pass
@@ -2611,10 +2622,17 @@ class Exporter(object):
             Exporter._swap_to_default_shader(sel)
 
             # Set image plane coverage and Maya render resolution to
-            # match the actual source image dimensions.
-            if camera:
-                plate_w, plate_h = self._get_image_plane_resolution(
-                    camera)
+            # match the actual source image dimensions. Unknown (no
+            # image plane, or its file unreadable): leave the scene's
+            # own values rather than stamping in 1920x1080.
+            plate_res = (self._get_image_plane_resolution(
+                camera, default=None) if camera else None)
+            if camera and not plate_res:
+                self.log("MA: plate resolution unknown; render "
+                         "resolution and image plane coverage left "
+                         "as they are.")
+            if plate_res:
+                plate_w, plate_h = plate_res
                 cam_shapes = cmds.listRelatives(
                     camera, shapes=True, type="camera") or []
                 for shp in cam_shapes:
@@ -2648,8 +2666,12 @@ class Exporter(object):
             # Redshift, etc.).  Covers both loaded and unloaded plugins.
             try:
                 self._delete_thirdparty_plugin_nodes()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.log("MA: removing third-party plugin nodes failed. "
+                         "See Script Editor.")
+                sys.stderr.write(
+                    LOG_PREFIX + " Third-party node cleanup failed: "
+                    "{}\n".format(exc))
 
             # Create metadata group with version and export date
             info_grp = cmds.group(em=True, name="ExportGenie_info")
@@ -3150,13 +3172,12 @@ class Exporter(object):
 
             # Build root flags  -- camera, geo, static/proxy geo only.
             # Rig roots are excluded  -- ABC needs just the mesh,
-            # camera, and any static geo.
-            all_roots = geo_roots + proxy_geos
-            if rig_roots:
-                all_roots = all_roots + rig_roots
+            # camera, and any static geo. Only exported roots count
+            # here: a camera under a rig root must be a root of its
+            # own, or it is left out of the file.
             cam_under_root = any(
                 self._is_descendant_of(camera, gr)
-                for gr in all_roots if gr
+                for gr in geo_roots + proxy_geos if gr
             )
             # Create metadata group and include as a root
             info_grp = self._create_metadata_grp()
@@ -3950,8 +3971,9 @@ class Exporter(object):
         double-offset in After Effects (where the JSX also sets position/
         rotation/scale), we duplicate the node, zero its transforms, and
         export the duplicate so vertices are written in local space.
-        This handles locked, constrained, or Alembic-driven channels
-        that would cause a direct xform set to silently fail.
+        The original is never touched; the duplicate has no incoming
+        connections and its channels are unlocked before the reset, and
+        it is deleted even when the export fails.
 
         Args:
             file_path: Output .obj path.
@@ -3965,22 +3987,30 @@ class Exporter(object):
                 cmds.loadPlugin("objExport")
 
             # Duplicate the geo and zero its transforms so the OBJ
-            # exporter writes vertices in local space.  This avoids
-            # issues with locked/constrained/Alembic-driven channels
-            # where cmds.xform would silently fail.
-            dup = cmds.duplicate(geo_node, rr=True, name="_obj_tmp_")[0]
-            cmds.delete(dup, ch=True)
+            # exporter writes vertices in local space.  The copy drops
+            # constraint/Alembic connections; its channels are
+            # unlocked so a locked original can still be reset.
+            dup = None
             try:
-                cmds.parent(dup, world=True)
-            except Exception:
-                pass
-            identity = [1, 0, 0, 0,
-                        0, 1, 0, 0,
-                        0, 0, 1, 0,
-                        0, 0, 0, 1]
-            cmds.xform(dup, worldSpace=True, matrix=identity)
+                dup = cmds.duplicate(
+                    geo_node, rr=True, name="_obj_tmp_")[0]
+                # Tracked by UUID: reparenting renames its path.
+                dup_uuid = cmds.ls(dup, uuid=True)[0]
+                cmds.delete(dup, ch=True)
+                try:
+                    cmds.parent(dup, world=True)
+                except Exception:
+                    pass  # already at world
+                dup = cmds.ls(dup_uuid, long=True)[0]
+                for attr in ("t", "r", "s", "tx", "ty", "tz",
+                             "rx", "ry", "rz", "sx", "sy", "sz"):
+                    cmds.setAttr("{}.{}".format(dup, attr), lock=False)
+                identity = [1, 0, 0, 0,
+                            0, 1, 0, 0,
+                            0, 0, 1, 0,
+                            0, 0, 0, 1]
+                cmds.xform(dup, worldSpace=True, matrix=identity)
 
-            try:
                 cmds.select(dup, replace=True)
                 cmds.file(
                     file_path,
@@ -3990,7 +4020,7 @@ class Exporter(object):
                     options="groups=1;ptgroups=1;materials=0;smoothing=1;normals=1",
                 )
             finally:
-                if cmds.objExists(dup):
+                if dup and cmds.objExists(dup):
                     cmds.delete(dup)
 
             return True
@@ -4033,22 +4063,6 @@ class Exporter(object):
         while cmds.objExists("{}{}".format(base, i)):
             i += 1
         return "{}{}".format(base, i)
-
-    @staticmethod
-    def _copy_rotate_order_and_pivots(src, tgt):
-        """Copy rotate order and world-space pivots from *src* to *tgt*."""
-        try:
-            ro = cmds.getAttr(src + ".rotateOrder")
-            cmds.setAttr(tgt + ".rotateOrder", ro)
-        except Exception:
-            pass
-        try:
-            rp = cmds.xform(src, q=True, ws=True, rp=True)
-            sp = cmds.xform(src, q=True, ws=True, sp=True)
-            cmds.xform(tgt, ws=True, rp=rp)
-            cmds.xform(tgt, ws=True, sp=sp)
-        except Exception:
-            pass
 
     @staticmethod
     def _bake_local_trs(src, tgt, start, end):
@@ -4132,7 +4146,8 @@ class Exporter(object):
                             "under {}: {}\n".format(
                                 src_parent, exc))
 
-            self._copy_rotate_order_and_pivots(src_xform, base_mesh)
+            # (The duplicate already carries the source's rotate order
+            # and pivots.)
             self._bake_local_trs(src_xform, base_mesh, start, end)
 
             # Create blendShape node on the base mesh
@@ -4372,6 +4387,45 @@ class Exporter(object):
                     except Exception:
                         pass
 
+    @staticmethod
+    def _import_all_references(log_fn=None):
+        """Import every reference in the scene, nested ones included.
+
+        A nested reference can only be imported once its parent has
+        been, so this repeats until a pass imports nothing. References
+        still left (unloaded, or Maya refused) are reported, not
+        swallowed: their nodes stay read-only in what gets exported.
+
+        Returns:
+            int: number of references imported.
+        """
+        imported = 0
+        failed = {}
+        progress = True
+        while progress:
+            progress = False
+            for ref_node in cmds.ls(type="reference") or []:
+                if ref_node.rsplit(":", 1)[-1] == "sharedReferenceNode":
+                    continue
+                try:
+                    if not cmds.referenceQuery(ref_node, isLoaded=True):
+                        failed[ref_node] = "not loaded"
+                        continue
+                    cmds.file(referenceNode=ref_node, importReference=True)
+                    imported += 1
+                    progress = True
+                except Exception as exc:
+                    failed[ref_node] = exc
+        left = [r for r in failed if cmds.objExists(r)]
+        for ref_node in left:
+            sys.stderr.write(
+                LOG_PREFIX + " Could not import reference {}: {}\n".format(
+                    ref_node, failed[ref_node]))
+        if left and log_fn:
+            log_fn("{} reference(s) could not be imported and stay "
+                   "referenced. See Script Editor.".format(len(left)))
+        return imported
+
     def prep_for_ue5_fbx_export(self, geo_roots, rig_roots,
                                 start_frame, end_frame, camera=None,
                                 skip_mesh_xforms=None):
@@ -4410,17 +4464,7 @@ class Exporter(object):
         # --- Import references so nodes become editable ---
         # Referenced nodes are read-only; importing converts them to
         # local nodes.  Safe because caller wraps in an undo chunk.
-        all_refs = cmds.ls(type="reference") or []
-        refs_imported = 0
-        for ref_node in all_refs:
-            if ref_node == "sharedReferenceNode":
-                continue
-            try:
-                cmds.file(referenceNode=ref_node, importReference=True)
-                refs_imported += 1
-            except Exception:
-                pass
-        if refs_imported:
+        if Exporter._import_all_references(log_fn=self.log):
             self._trace("Importing references...")
 
         # --- Step 0: Bake camera animation ---
@@ -4926,7 +4970,9 @@ class Exporter(object):
                 fullPath=True
             ) or []
             seen_mesh_xforms = set(all_mesh_xforms)
-            for desc in [root] + descendants:
+            # The root by its long name, like its descendants: the
+            # skip and baked sets it is checked against are long paths.
+            for desc in cmds.ls(root, long=True)[:1] + descendants:
                 shapes = cmds.listRelatives(
                     desc, shapes=True, type="mesh", fullPath=True
                 ) or []
@@ -5012,6 +5058,10 @@ class Exporter(object):
             if mesh_xform in skip_mesh_xforms:
                 continue
             if mesh_xform in baked_mesh_set:
+                continue
+            # Constraint-driven transforms were baked to keys in Step 1;
+            # freezing one would add its values on top of its own keys.
+            if mesh_xform in constrained_set:
                 continue
             # Skip skinned meshes
             history = cmds.listHistory(
@@ -5149,7 +5199,7 @@ class Exporter(object):
     def detect_vertex_anim_meshes(self, geo_roots, start_frame, end_frame):
         """Detect meshes with per-vertex animation under geo_roots.
 
-        Samples 3 vertex positions across 4 frames (start, 1/3, 2/3,
+        Compares every point across 4 frames (start, 1/3, 2/3,
         end) to find meshes with real vertex deformation (vs.
         AlembicNode only driving TRS).  Multiple sample frames avoid
         false negatives when a mesh returns to rest pose at the
@@ -5201,69 +5251,70 @@ class Exporter(object):
         if not mesh_xforms:
             return vertex_anim_set
 
-        original_time = cmds.currentTime(query=True)
         sf = int(start_frame)
         ef = int(end_frame)
 
         # Sample at start, 1/3, 2/3, and end for robust detection
-        # (avoids missing meshes that return to rest pose at endpoints)
+        # (avoids missing meshes that return to rest pose at
+        # endpoints). Never outside the range: a one-frame export has
+        # one sample and so nothing to compare.
         sample_frames = sorted(set([
             sf,
-            sf + max(1, (ef - sf) // 3),
-            sf + max(1, (ef - sf) * 2 // 3),
-            ef,
+            sf + max(0, ef - sf) // 3,
+            sf + max(0, ef - sf) * 2 // 3,
+            max(sf, ef),
         ]))
 
-        # Collect reference positions at first sample frame
-        cmds.currentTime(sample_frames[0], edit=True)
-        positions_ref = {}  # {long_name: (shape, indices, [pos, ...])}
-        for xform in mesh_xforms:
-            shapes = cmds.listRelatives(
-                xform, shapes=True, type="mesh", fullPath=True
-            ) or []
-            for shp in shapes:
-                try:
-                    if cmds.getAttr(shp + ".intermediateObject"):
-                        continue
-                except Exception:
-                    pass
-                vtx_count = cmds.polyEvaluate(shp, vertex=True)
-                if not vtx_count:
-                    continue
-                indices = list(set(
-                    [0, vtx_count // 2, max(0, vtx_count - 1)]))
-                pts = []
-                for idx in indices:
-                    pts.append(cmds.pointPosition(
-                        "{}.vtx[{}]".format(shp, idx), local=True))
-                positions_ref[xform] = (shp, indices, pts)
-                break  # one non-intermediate shape is enough
+        def _points(shp):
+            # Every point, in one call: a handful of sample vertices
+            # missed local deformation (a blink, a mouth).
+            return cmds.xform(
+                shp + ".vtx[*]", query=True, objectSpace=True,
+                translation=True) or []
 
-        # Compare against remaining sample frames
-        for sample_frame in sample_frames[1:]:
-            if not positions_ref:
-                break
-            cmds.currentTime(sample_frame, edit=True)
-            still_checking = {}
-            for long_name, (shp, indices, pts_a) in positions_ref.items():
-                if long_name in vertex_anim_set:
-                    continue
-                found = False
-                for i, idx in enumerate(indices):
-                    pos_b = cmds.pointPosition(
-                        "{}.vtx[{}]".format(shp, idx), local=True)
-                    for c in range(3):
-                        if abs(pts_a[i][c] - pos_b[c]) > 1e-5:
-                            vertex_anim_set.add(long_name)
-                            found = True
-                            break
-                    if found:
+        original_time = cmds.currentTime(query=True)
+        try:
+            # Collect reference positions at first sample frame
+            cmds.currentTime(sample_frames[0], edit=True)
+            positions_ref = {}  # {long_name: (shape, [x, y, z, ...])}
+            for xform in mesh_xforms:
+                shapes = cmds.listRelatives(
+                    xform, shapes=True, type="mesh", fullPath=True
+                ) or []
+                for shp in shapes:
+                    try:
+                        if cmds.getAttr(shp + ".intermediateObject"):
+                            continue
+                    except Exception:
+                        pass
+                    # Nothing feeding inMesh: the points are the
+                    # shape's own and cannot move over time.
+                    if not cmds.listConnections(
+                            shp + ".inMesh", source=True,
+                            destination=False):
                         break
-                if not found:
-                    still_checking[long_name] = (shp, indices, pts_a)
-            positions_ref = still_checking
+                    pts = _points(shp)
+                    if pts:
+                        positions_ref[xform] = (shp, pts)
+                    break  # one non-intermediate shape is enough
 
-        cmds.currentTime(original_time, edit=True)
+            # Compare against remaining sample frames
+            for sample_frame in sample_frames[1:]:
+                if not positions_ref:
+                    break
+                cmds.currentTime(sample_frame, edit=True)
+                still_checking = {}
+                for long_name, (shp, pts_a) in positions_ref.items():
+                    pts_b = _points(shp)
+                    if len(pts_b) != len(pts_a) or any(
+                            abs(a - b) > 1e-5
+                            for a, b in zip(pts_a, pts_b)):
+                        vertex_anim_set.add(long_name)
+                    else:
+                        still_checking[long_name] = (shp, pts_a)
+                positions_ref = still_checking
+        finally:
+            cmds.currentTime(original_time, edit=True)
         return vertex_anim_set
 
     def prepare_face_track_for_export(self, picked_nodes, start_frame,
@@ -17588,18 +17639,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                             [static_geo] if static_geo else [])
                         try:
                             # Import references
-                            all_refs = cmds.ls(
-                                type="reference") or []
-                            for ref_node in all_refs:
-                                if ref_node == \
-                                        "sharedReferenceNode":
-                                    continue
-                                try:
-                                    cmds.file(
-                                        referenceNode=ref_node,
-                                        importReference=True)
-                                except Exception:
-                                    pass
+                            Exporter._import_all_references(
+                                log_fn=self._log)
 
                             # Strip namespaces
                             all_ns = cmds.namespaceInfo(
