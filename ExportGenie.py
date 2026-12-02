@@ -56,7 +56,7 @@ from maya.OpenMayaUI import MQtUtil
 # Constants
 # ---------------------------------------------------------------------------
 TOOL_NAME = "ExportGenie"
-TOOL_VERSION = "v24"
+TOOL_VERSION = "v24.1"
 WINDOW_NAME = "multiExportWindow"
 WORKSPACE_CONTROL_NAME = "exportGenieWorkspaceControl"
 SHELF_BUTTON_LABEL = "ExportGenie"
@@ -15168,7 +15168,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         scene_base, version_str, _ = self._export_naming()
         preview_tag = {TAB_CAMERA_TRACK: "cam", TAB_MATCHMOVE: "charMM",
                        TAB_FACE_TRACK: "KTHead"}.get(active_tab, "cam")
-        folder_name = "{}_{}_{}".format(
+        shot_label = "{}_{}_{}".format(
             scene_base, preview_tag, version_str or "v01")
         pb_kwargs = dict(
             raw_playblast=raw_pb,

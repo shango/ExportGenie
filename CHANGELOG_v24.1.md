@@ -1,4 +1,14 @@
-# Export Genie v24 - What's New
+# Export Genie v24.1 - What's New
+
+## Fixed in v24.1
+
+- **Render Preview works again.** In v24 the Render Preview button did
+  nothing when clicked, on every tab. It now renders the frame and opens
+  it in your image viewer, as before.
+
+---
+
+# New in v24
 
 ## New folder and file naming (Pre Pro 3d publishing)
 
@@ -79,12 +89,12 @@ Two things to watch for when it's on:
 
 ---
 
-## What's in the zip
+# What's in the zip
 
 - `ExportGenie.py` - the tool. Drag it into a Maya viewport to install
   or upgrade.
 - `README.md` - full documentation.
-- `CHANGELOG_v24.md` - this file.
+- `CHANGELOG_v24.1.md` - this file.
 - `bin/win/ffmpeg.exe`, `bin/mac/ffmpeg` - used to make the playblast
   movies.
 - `templates/qc_v01_.nk`, `templates/ud_qc_v02_.nk` - the Nuke QC
