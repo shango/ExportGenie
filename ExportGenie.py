@@ -2058,6 +2058,28 @@ class Exporter(object):
             return False
 
     @staticmethod
+    def _clear_png_sequence(path_base):
+        """Delete <path_base>.*.png left by an earlier render.
+
+        The QC temp folders are fixed per shot and survive a failed run.
+        ffmpeg reads an image sequence until the first missing frame, so
+        a shorter re-render on top of old frames picked them up as extra
+        frames at the end of the movie. Only this sequence's files are
+        removed; other files in the folder are left alone.
+        """
+        import glob as _glob
+        pattern = os.path.join(
+            _glob.escape(os.path.dirname(path_base)),
+            _glob.escape(os.path.basename(path_base)) + ".*.png")
+        for f in _glob.glob(pattern):
+            try:
+                os.remove(f)
+            except OSError as exc:
+                sys.stderr.write(
+                    "{} could not remove stale frame {}: {}\n".format(
+                        LOG_PREFIX, f, exc))
+
+    @staticmethod
     def _cleanup_temp_pngs(png_dir):
         """Delete a temporary PNG sequence directory.
 
@@ -2322,9 +2344,93 @@ class Exporter(object):
         return count
 
     @staticmethod
+    def _isolate_members(panel):
+        """Members of *panel*'s isolate-select set ([] if none)."""
+        try:
+            view_set = cmds.isolateSelect(
+                panel, query=True, viewObjects=True)
+            if view_set and cmds.objExists(view_set):
+                return cmds.sets(view_set, query=True) or []
+        except Exception:
+            pass
+        return []
+
+    @staticmethod
+    def _set_isolate_members(panel, members):
+        """Make *members* the whole of *panel*'s isolate-select set.
+
+        Used to empty an isolation the artist already had before the QC
+        adds its own objects (or their isolated props render in the
+        movie), and to put their members back afterwards (or ours stay
+        isolated in their viewport).
+        """
+        try:
+            view_set = cmds.isolateSelect(
+                panel, query=True, viewObjects=True)
+            if not view_set or not cmds.objExists(view_set):
+                return
+            cmds.sets(clear=view_set)
+            keep = [m for m in members or []
+                    if cmds.objExists(m.split(".", 1)[0])]
+            if keep:
+                cmds.sets(keep, add=view_set)
+            cmds.isolateSelect(panel, update=True)
+        except Exception as exc:
+            sys.stderr.write(
+                LOG_PREFIX + " isolate select reset failed: {}\n".format(
+                    exc))
+
+    @staticmethod
+    def _shading_assignments(node):
+        """Every shading assignment on *node* (a shape, or a transform
+        meaning its shapes) as ``[(shadingEngine, [members])]``.
+
+        Members are what the set actually holds -- the whole shape, or
+        face ranges for a per-face assignment -- so
+        _restore_shading_assignments puts back exactly what was there.
+        Saving only the first shadingEngine and re-assigning the whole
+        object to it collapsed per-face materials to one.
+        """
+        if cmds.ls(node, shapes=True):
+            shapes = cmds.ls(node, long=True) or []
+        else:
+            shapes = cmds.listRelatives(
+                node, shapes=True, noIntermediate=True,
+                fullPath=True) or []
+        saved = []
+        for shp in shapes:
+            owners = {shp}
+            owners.update(cmds.listRelatives(
+                shp, parent=True, fullPath=True) or [])
+            sgs = []
+            for sg in cmds.listConnections(
+                    shp, type="shadingEngine") or []:
+                if sg not in sgs:
+                    sgs.append(sg)
+            for sg in sgs:
+                members = [
+                    m for m in cmds.ls(
+                        cmds.sets(sg, query=True) or [], long=True)
+                    if m.split(".", 1)[0] in owners]
+                if members:
+                    saved.append((sg, members))
+        return saved
+
+    @staticmethod
+    def _restore_shading_assignments(saved):
+        """Put back assignments saved by _shading_assignments."""
+        for sg, members in saved or []:
+            try:
+                if cmds.objExists(sg):
+                    cmds.sets(members, edit=True, forceElement=sg)
+            except Exception:
+                pass
+
+    @staticmethod
     def _swap_to_default_shader(roots):
         """Assign every renderable surface under *roots* to Maya's
-        default lambert.  Returns ``{shape: original shadingEngine}``.
+        default lambert.  Returns ``{shape: saved assignments}`` (see
+        _shading_assignments) for the shapes it changed.
 
         A shading network is what carries paths to the original
         textures into an export, so both the .ma and the .fbx strip it.
@@ -2347,12 +2453,13 @@ class Exporter(object):
         original = {}
         for shp in surfaces:
             try:
-                sgs = cmds.listConnections(
-                    shp, type="shadingEngine") or []
+                saved = Exporter._shading_assignments(shp)
             except Exception:
                 continue
-            if sgs and sgs[0] != "initialShadingGroup":
-                original[shp] = sgs[0]
+            # Any non-default material, including one on a few faces,
+            # carries its texture paths into the export.
+            if any(sg != "initialShadingGroup" for sg, _ in saved):
+                original[shp] = saved
         # One batched set edit instead of per-shape edits (each edit
         # dirties the shading graph and is replayed by any undo).
         if original:
@@ -2971,14 +3078,8 @@ class Exporter(object):
                 mel_path = file_path.replace("\\", "/").replace('"', '\\"')
                 mel.eval('FBXExport -f "{}" -s'.format(mel_path))
             finally:
-                for shp, shp_sg in fbx_orig_shading.items():
-                    try:
-                        if (cmds.objExists(shp)
-                                and cmds.objExists(shp_sg)):
-                            cmds.sets(shp, edit=True,
-                                      forceElement=shp_sg)
-                    except Exception:
-                        pass
+                for saved in fbx_orig_shading.values():
+                    Exporter._restore_shading_assignments(saved)
                 if cmds.objExists(info_grp):
                     try:
                         cmds.delete(info_grp)
@@ -5368,1118 +5469,974 @@ class Exporter(object):
         # and restoring the blue we set, so sharing one set of sentinels
         # would leave the artist's own background lost behind ours.
         qc_bg_saved = None
+        # Everything the viewport-restore finally below reads, set up
+        # front so that restore also runs (as a no-op for anything
+        # not yet changed) when the setup code itself throws.
+        model_panel = None
+        original_cam = None
+        original_pan_zoom = None
+        original_far_clip = None
+        original_grid = None
+        original_sel = None
+        original_hud_vis = {}
+        hud_names_to_remove = []
+        original_font_mode = None
+        original_font_size = None
+        original_culling = {}
+        original_display = None
+        original_aa = None
+        original_msaa_count = None
+        original_smooth_wire = None
+        original_editor_vis = {}
+        original_ct_wos = None
+        original_ct_shading = {}
+        ct_bg_shader_nodes = []
+        original_layer_vis = {}
+        original_layer_playback = {}
+        original_isolate_state = False
+        original_isolate_members = None
+        original_mm_display = None
+        original_mm_wos = None
+        original_mm_smooth_wire = None
+        original_mm_aa = None
+        original_mm_msaa_count = None
+        original_mm_motion_blur = None
+        original_shading = {}
+        checker_nodes = []
+        original_display_textures = None
+        original_display_lights = None
+        original_use_default_mtl = None
+        original_image_plane = None
+        original_nurbs_curves = None
+        original_shadows = None
+        holdout_shading = {}
+        holdout_vis = {}
+        auto_qc_crown = None
+        original_flat_lighting = None
         try:
-            # Validate format availability
-            pb_format = None
-            if mp4_mode:
-                pb_format = "image"
-                if not self._find_ffmpeg():
-                    if sys.platform == "win32":
-                        fix_msg = (
-                            "How to fix:\n"
-                            "Re-install Export Genie by dragging "
-                            "the .py file (from the folder "
-                            "containing bin/) into Maya's "
-                            "viewport.\n\n"
-                            "Expected location:\n"
-                            "{}".format(
-                                os.path.join(
-                                    os.path.dirname(
-                                        os.path.abspath(__file__)),
-                                    "bin", "win", "ffmpeg.exe")))
-                    else:
-                        fix_msg = (
-                            "How to fix:\n"
-                            "Install ffmpeg via your system "
-                            "package manager:\n"
-                            "  macOS:  brew install ffmpeg\n"
-                            "  Linux:  sudo apt install ffmpeg")
-                    cmds.confirmDialog(
-                        title="Cannot Create QC Movie",
-                        message=(
-                            "Export Genie {}\n\n"
-                            "ffmpeg was not found.\n\n"
-                            "The H.264 .mp4 format requires "
-                            "ffmpeg.\n\n"
-                            "{}".format(TOOL_VERSION, fix_msg)),
-                        button=["OK"],
-                    )
-                    return False
-                self._trace("Checking for ffmpeg...")
-            elif png_mode:
-                pb_format = "image"
-                self._trace("Setting up viewport...")
-            else:
-                pb_format, diag = self._validate_playblast_format()
-                self._trace("Setting up viewport...")
+            try:
+                # Validate format availability
+                pb_format = None
+                if mp4_mode:
+                    pb_format = "image"
+                    if not self._find_ffmpeg():
+                        if sys.platform == "win32":
+                            fix_msg = (
+                                "How to fix:\n"
+                                "Re-install Export Genie by dragging "
+                                "the .py file (from the folder "
+                                "containing bin/) into Maya's "
+                                "viewport.\n\n"
+                                "Expected location:\n"
+                                "{}".format(
+                                    os.path.join(
+                                        os.path.dirname(
+                                            os.path.abspath(__file__)),
+                                        "bin", "win", "ffmpeg.exe")))
+                        else:
+                            fix_msg = (
+                                "How to fix:\n"
+                                "Install ffmpeg via your system "
+                                "package manager:\n"
+                                "  macOS:  brew install ffmpeg\n"
+                                "  Linux:  sudo apt install ffmpeg")
+                        cmds.confirmDialog(
+                            title="Cannot Create QC Movie",
+                            message=(
+                                "Export Genie {}\n\n"
+                                "ffmpeg was not found.\n\n"
+                                "The H.264 .mp4 format requires "
+                                "ffmpeg.\n\n"
+                                "{}".format(TOOL_VERSION, fix_msg)),
+                            button=["OK"],
+                        )
+                        return False
+                    self._trace("Checking for ffmpeg...")
+                elif png_mode:
+                    pb_format = "image"
+                    self._trace("Setting up viewport...")
+                else:
+                    pb_format, diag = self._validate_playblast_format()
+                    self._trace("Setting up viewport...")
 
-                if pb_format is None:
-                    # Build a clear, non-technical message
-                    if sys.platform == "win32":
-                        qt_info = self._check_quicktime_windows()
-                        if not qt_info["registry_found"]:
-                            msg = (
-                                "QuickTime is not installed.\n\n"
-                                "The QC movie export needs Apple QuickTime "
-                                "to create .mov files.\n\n"
-                                "How to fix:\n"
-                                "  1. Download QuickTime 7.7.9 for Windows "
-                                "from apple.com\n"
-                                "  2. Run the installer and make sure "
-                                "'QuickTime Essentials' is checked\n"
-                                "  3. Close and reopen Maya")
-                        elif not qt_info["qts_found"]:
-                            msg = (
-                                "QuickTime is only partially installed.\n\n"
-                                "Maya found a QuickTime entry on this "
-                                "machine, but the core files are missing "
-                                "from disk.\n\n"
-                                "How to fix:\n"
-                                "  1. Uninstall QuickTime from "
-                                "Add/Remove Programs\n"
-                                "  2. Reinstall QuickTime 7.7.9 for "
-                                "Windows\n"
-                                "  3. Close and reopen Maya")
+                    if pb_format is None:
+                        # Build a clear, non-technical message
+                        if sys.platform == "win32":
+                            qt_info = self._check_quicktime_windows()
+                            if not qt_info["registry_found"]:
+                                msg = (
+                                    "QuickTime is not installed.\n\n"
+                                    "The QC movie export needs Apple QuickTime "
+                                    "to create .mov files.\n\n"
+                                    "How to fix:\n"
+                                    "  1. Download QuickTime 7.7.9 for Windows "
+                                    "from apple.com\n"
+                                    "  2. Run the installer and make sure "
+                                    "'QuickTime Essentials' is checked\n"
+                                    "  3. Close and reopen Maya")
+                            elif not qt_info["qts_found"]:
+                                msg = (
+                                    "QuickTime is only partially installed.\n\n"
+                                    "Maya found a QuickTime entry on this "
+                                    "machine, but the core files are missing "
+                                    "from disk.\n\n"
+                                    "How to fix:\n"
+                                    "  1. Uninstall QuickTime from "
+                                    "Add/Remove Programs\n"
+                                    "  2. Reinstall QuickTime 7.7.9 for "
+                                    "Windows\n"
+                                    "  3. Close and reopen Maya")
+                            else:
+                                msg = (
+                                    "QuickTime is installed, but Maya cannot "
+                                    "use it.\n\n"
+                                    "The QuickTime files are on disk but Maya "
+                                    "does not see the .mov format.\n\n"
+                                    "How to fix:\n"
+                                    "  1. Close and reopen Maya (this is "
+                                    "required after installing QuickTime)\n"
+                                    "  2. If that doesn't work, uninstall "
+                                    "QuickTime, reinstall it using the "
+                                    "'Full' option, and reopen Maya")
                         else:
                             msg = (
-                                "QuickTime is installed, but Maya cannot "
-                                "use it.\n\n"
-                                "The QuickTime files are on disk but Maya "
-                                "does not see the .mov format.\n\n"
-                                "How to fix:\n"
-                                "  1. Close and reopen Maya (this is "
-                                "required after installing QuickTime)\n"
-                                "  2. If that doesn't work, uninstall "
-                                "QuickTime, reinstall it using the "
-                                "'Full' option, and reopen Maya")
-                    else:
-                        msg = (
-                            "No .mov format is available.\n\n"
-                            "AVFoundation should be built-in on macOS. "
-                            "Go to Windows > Settings/Preferences > "
-                            "Plug-in Manager and check that media "
-                            "plugins are loaded.")
-                    cmds.confirmDialog(
-                        title="Cannot Create QC Movie",
-                        message="Export Genie {}\n\n{}".format(
-                            TOOL_VERSION, msg),
-                        button=["OK"],
+                                "No .mov format is available.\n\n"
+                                "AVFoundation should be built-in on macOS. "
+                                "Go to Windows > Settings/Preferences > "
+                                "Plug-in Manager and check that media "
+                                "plugins are loaded.")
+                        cmds.confirmDialog(
+                            title="Cannot Create QC Movie",
+                            message="Export Genie {}\n\n{}".format(
+                                TOOL_VERSION, msg),
+                            button=["OK"],
+                        )
+                        return False
+
+                # Find a visible model panel for the playblast.
+                model_panel = None
+                for panel in (cmds.getPanel(visiblePanels=True) or []):
+                    if cmds.getPanel(typeOf=panel) == "modelPanel":
+                        model_panel = panel
+                        break
+                if not model_panel:
+                    panels = cmds.getPanel(type="modelPanel") or []
+                    if panels:
+                        model_panel = panels[0]
+
+                # Switch camera and ensure this panel has focus so
+                # cmds.playblast renders from it (not from whichever
+                # panel the user last clicked in).
+                original_cam = None
+                original_pan_zoom = None
+                if camera and model_panel:
+                    original_cam = cmds.modelPanel(
+                        model_panel, query=True, camera=True
                     )
-                    return False
-
-            # Find a visible model panel for the playblast.
-            model_panel = None
-            for panel in (cmds.getPanel(visiblePanels=True) or []):
-                if cmds.getPanel(typeOf=panel) == "modelPanel":
-                    model_panel = panel
-                    break
-            if not model_panel:
-                panels = cmds.getPanel(type="modelPanel") or []
-                if panels:
-                    model_panel = panels[0]
-
-            # Switch camera and ensure this panel has focus so
-            # cmds.playblast renders from it (not from whichever
-            # panel the user last clicked in).
-            original_cam = None
-            original_pan_zoom = None
-            if camera and model_panel:
-                original_cam = cmds.modelPanel(
-                    model_panel, query=True, camera=True
-                )
-                cmds.lookThru(model_panel, camera)
-                try:
-                    cmds.setFocus(model_panel)
-                except Exception:
-                    pass
-
-            # Disable 2D pan/zoom  -- animation aid, not for QC renders.
-            # Extend far clipping plane so distant geometry is visible.
-            original_far_clip = None
-            if camera:
-                cam_shapes = cmds.listRelatives(
-                    camera, shapes=True, type="camera") or []
-                if cam_shapes:
+                    cmds.lookThru(model_panel, camera)
                     try:
-                        original_pan_zoom = cmds.getAttr(
-                            cam_shapes[0] + ".panZoomEnabled")
-                        cmds.setAttr(
-                            cam_shapes[0] + ".panZoomEnabled", False)
-                    except Exception:
-                        pass
-                    if not self.keep_clip:
-                        try:
-                            original_far_clip = cmds.getAttr(
-                                cam_shapes[0] + ".farClipPlane")
-                            cmds.setAttr(
-                                cam_shapes[0] + ".farClipPlane",
-                                far_clip)
-                        except Exception:
-                            pass
-
-            # Hide the grid for all QC renders.
-            original_grid = None
-            if model_panel:
-                try:
-                    original_grid = cmds.modelEditor(
-                        model_panel, query=True, grid=True)
-                    cmds.modelEditor(
-                        model_panel, edit=True, grid=False)
-                except Exception:
-                    pass
-
-            # Force the blue background for all QC renders, so the movie
-            # does not inherit whatever background the artist happens to
-            # be working in. Skipped under raw_playblast, whose whole
-            # promise ("Use Current Viewport Settings") is that the
-            # artist's own viewport is left alone.
-            if not raw_playblast:
-                qc_bg_saved = Exporter._apply_qc_background()
-
-            # Clear selection so no highlight appears in the playblast
-            original_sel = cmds.ls(selection=True)
-            cmds.select(clear=True)
-
-            # Resolve per-frame focal length for the metadata overlay.
-            # Sampled at every rendered frame so a lens animated over
-            # the shot burns in the right value on each frame instead
-            # of one value for the whole clip.  getAttr(time=) reads
-            # the attribute at that time without scrubbing the scene.
-            hud_focal_lengths = None
-            if camera and show_hud:
-                cam_shapes = cmds.listRelatives(
-                    camera, shapes=True, type="camera") or []
-                if cam_shapes:
-                    fl_attr = cam_shapes[0] + ".focalLength"
-                    try:
-                        n_frames = (int(end_frame)
-                                    - int(start_frame) + 1)
-                        # Static lens (no incoming connection): one
-                        # read instead of a timed DG evaluation per
-                        # frame.
-                        if cmds.listConnections(
-                                fl_attr, source=True,
-                                destination=False):
-                            hud_focal_lengths = [
-                                cmds.getAttr(fl_attr, time=frame)
-                                for frame in range(
-                                    int(start_frame),
-                                    int(end_frame) + 1)
-                            ]
-                        else:
-                            hud_focal_lengths = (
-                                [cmds.getAttr(fl_attr)] * n_frames)
+                        cmds.setFocus(model_panel)
                     except Exception:
                         pass
 
-            # Top-left HUD label = the shot/export name the artist
-            # typed (e.g. "AVAL0007_pl01_charMM_v04"). Comes from the
-            # caller; we no longer derive it from the image plane
-            # path so the HUD reflects the export context, not
-            # whichever plate happens to be loaded on the camera.
-            hud_plate_name = shot_name or ""
-
-            # Top-right HUD = rig name / version, read from each rig
-            # root's Notes field.  Resolved once here rather than per
-            # encode call so the scene is walked a single time.
-            hud_rig_lines = (
-                self._read_rig_note_lines(rig_roots) if show_hud else [])
-            if hud_rig_lines:
-                sys.stderr.write(
-                    LOG_PREFIX + " Rig HUD: {}\n".format(
-                        "   ".join(hud_rig_lines)))
-
-            # --- HUD overlay for frame / focal length ---
-            original_hud_vis = {}
-            hud_names_to_remove = []
-            original_font_mode = None
-            original_font_size = None
-
-            if show_hud:
-                # Bump VP2.0 HUD font to max (24) for readability
-                try:
-                    original_font_mode = cmds.displayPref(
-                        query=True, fontSettingMode=True)
-                    original_font_size = cmds.displayPref(
-                        query=True, defaultFontSize=True)
-                    cmds.displayPref(fontSettingMode=2,
-                                     defaultFontSize=24)
-                    cmds.refresh(force=True)
-                except Exception:
-                    pass
-
-                # Save and hide all existing HUDs
-                existing_huds = (
-                    cmds.headsUpDisplay(listHeadsUpDisplays=True) or [])
-                for hud_name in existing_huds:
-                    try:
-                        original_hud_vis[hud_name] = cmds.headsUpDisplay(
-                            hud_name, query=True, visible=True)
-                        cmds.headsUpDisplay(
-                            hud_name, edit=True, visible=False)
-                    except Exception:
-                        pass
-
-                # Resolve camera shape for focal length
-                hud_cam_shape = None
+                # Disable 2D pan/zoom  -- animation aid, not for QC renders.
+                # Extend far clipping plane so distant geometry is visible.
+                original_far_clip = None
                 if camera:
                     cam_shapes = cmds.listRelatives(
                         camera, shapes=True, type="camera") or []
                     if cam_shapes:
-                        hud_cam_shape = cam_shapes[0]
+                        try:
+                            original_pan_zoom = cmds.getAttr(
+                                cam_shapes[0] + ".panZoomEnabled")
+                            cmds.setAttr(
+                                cam_shapes[0] + ".panZoomEnabled", False)
+                        except Exception:
+                            pass
+                        if not self.keep_clip:
+                            try:
+                                original_far_clip = cmds.getAttr(
+                                    cam_shapes[0] + ".farClipPlane")
+                                cmds.setAttr(
+                                    cam_shapes[0] + ".farClipPlane",
+                                    far_clip)
+                            except Exception:
+                                pass
 
-                # Frame number HUD (bottom-center)
-                hud_frame = "ExportGenie_FrameHUD"
-                if cmds.headsUpDisplay(hud_frame, exists=True):
-                    cmds.headsUpDisplay(hud_frame, remove=True)
-                cmds.headsUpDisplay(
-                    hud_frame, section=7,
-                    block=cmds.headsUpDisplay(nextFreeBlock=7),
-                    label="",
-                    labelFontSize="large",
-                    dataFontSize="large",
-                    blockSize="large",
-                    command=lambda: int(cmds.currentTime(query=True)),
-                    attachToRefresh=True,
-                )
-                hud_names_to_remove.append(hud_frame)
+                # Hide the grid for all QC renders.
+                original_grid = None
+                if model_panel:
+                    try:
+                        original_grid = cmds.modelEditor(
+                            model_panel, query=True, grid=True)
+                        cmds.modelEditor(
+                            model_panel, edit=True, grid=False)
+                    except Exception:
+                        pass
 
-                # Focal length HUD (bottom-right)
-                if hud_cam_shape:
-                    hud_fl = "ExportGenie_FocalLengthHUD"
-                    if cmds.headsUpDisplay(hud_fl, exists=True):
-                        cmds.headsUpDisplay(hud_fl, remove=True)
-                    fl_shape = hud_cam_shape
+                # Force the blue background for all QC renders, so the movie
+                # does not inherit whatever background the artist happens to
+                # be working in. Skipped under raw_playblast, whose whole
+                # promise ("Use Current Viewport Settings") is that the
+                # artist's own viewport is left alone.
+                if not raw_playblast:
+                    qc_bg_saved = Exporter._apply_qc_background()
+
+                # Clear selection so no highlight appears in the playblast
+                original_sel = cmds.ls(selection=True)
+                cmds.select(clear=True)
+
+                # Resolve per-frame focal length for the metadata overlay.
+                # Sampled at every rendered frame so a lens animated over
+                # the shot burns in the right value on each frame instead
+                # of one value for the whole clip.  getAttr(time=) reads
+                # the attribute at that time without scrubbing the scene.
+                hud_focal_lengths = None
+                if camera and show_hud:
+                    cam_shapes = cmds.listRelatives(
+                        camera, shapes=True, type="camera") or []
+                    if cam_shapes:
+                        fl_attr = cam_shapes[0] + ".focalLength"
+                        try:
+                            n_frames = (int(end_frame)
+                                        - int(start_frame) + 1)
+                            # Static lens (no incoming connection): one
+                            # read instead of a timed DG evaluation per
+                            # frame.
+                            if cmds.listConnections(
+                                    fl_attr, source=True,
+                                    destination=False):
+                                hud_focal_lengths = [
+                                    cmds.getAttr(fl_attr, time=frame)
+                                    for frame in range(
+                                        int(start_frame),
+                                        int(end_frame) + 1)
+                                ]
+                            else:
+                                hud_focal_lengths = (
+                                    [cmds.getAttr(fl_attr)] * n_frames)
+                        except Exception:
+                            pass
+
+                # Top-left HUD label = the shot/export name the artist
+                # typed (e.g. "AVAL0007_pl01_charMM_v04"). Comes from the
+                # caller; we no longer derive it from the image plane
+                # path so the HUD reflects the export context, not
+                # whichever plate happens to be loaded on the camera.
+                hud_plate_name = shot_name or ""
+
+                # Top-right HUD = rig name / version, read from each rig
+                # root's Notes field.  Resolved once here rather than per
+                # encode call so the scene is walked a single time.
+                hud_rig_lines = (
+                    self._read_rig_note_lines(rig_roots) if show_hud else [])
+                if hud_rig_lines:
+                    sys.stderr.write(
+                        LOG_PREFIX + " Rig HUD: {}\n".format(
+                            "   ".join(hud_rig_lines)))
+
+                # --- HUD overlay for frame / focal length ---
+                original_hud_vis = {}
+                hud_names_to_remove = []
+                original_font_mode = None
+                original_font_size = None
+
+                if show_hud:
+                    # Bump VP2.0 HUD font to max (24) for readability
+                    try:
+                        original_font_mode = cmds.displayPref(
+                            query=True, fontSettingMode=True)
+                        original_font_size = cmds.displayPref(
+                            query=True, defaultFontSize=True)
+                        cmds.displayPref(fontSettingMode=2,
+                                         defaultFontSize=24)
+                        cmds.refresh(force=True)
+                    except Exception:
+                        pass
+
+                    # Save and hide all existing HUDs
+                    existing_huds = (
+                        cmds.headsUpDisplay(listHeadsUpDisplays=True) or [])
+                    for hud_name in existing_huds:
+                        try:
+                            original_hud_vis[hud_name] = cmds.headsUpDisplay(
+                                hud_name, query=True, visible=True)
+                            cmds.headsUpDisplay(
+                                hud_name, edit=True, visible=False)
+                        except Exception:
+                            pass
+
+                    # Resolve camera shape for focal length
+                    hud_cam_shape = None
+                    if camera:
+                        cam_shapes = cmds.listRelatives(
+                            camera, shapes=True, type="camera") or []
+                        if cam_shapes:
+                            hud_cam_shape = cam_shapes[0]
+
+                    # Frame number HUD (bottom-center)
+                    hud_frame = "ExportGenie_FrameHUD"
+                    if cmds.headsUpDisplay(hud_frame, exists=True):
+                        cmds.headsUpDisplay(hud_frame, remove=True)
                     cmds.headsUpDisplay(
-                        hud_fl, section=8,
-                        block=cmds.headsUpDisplay(nextFreeBlock=8),
+                        hud_frame, section=7,
+                        block=cmds.headsUpDisplay(nextFreeBlock=7),
                         label="",
                         labelFontSize="large",
+                        dataFontSize="large",
                         blockSize="large",
-                        command=lambda: "FL {:.1f}".format(
-                            cmds.getAttr(
-                                fl_shape + ".focalLength")),
+                        command=lambda: int(cmds.currentTime(query=True)),
                         attachToRefresh=True,
                     )
-                    hud_names_to_remove.append(hud_fl)
+                    hud_names_to_remove.append(hud_frame)
 
-            # Playblast colour management  -- set once and persist.
-            # When render_raw_srgb is True we ensure the Preferences >
-            # Color Management > Playblast view transform is Raw (sRGB).
-            # The change is intentionally left in the scene file so it
-            # is NOT part of the undo block and not restored afterwards.
+                    # Focal length HUD (bottom-right)
+                    if hud_cam_shape:
+                        hud_fl = "ExportGenie_FocalLengthHUD"
+                        if cmds.headsUpDisplay(hud_fl, exists=True):
+                            cmds.headsUpDisplay(hud_fl, remove=True)
+                        fl_shape = hud_cam_shape
+                        cmds.headsUpDisplay(
+                            hud_fl, section=8,
+                            block=cmds.headsUpDisplay(nextFreeBlock=8),
+                            label="",
+                            labelFontSize="large",
+                            blockSize="large",
+                            command=lambda: "FL {:.1f}".format(
+                                cmds.getAttr(
+                                    fl_shape + ".focalLength")),
+                            attachToRefresh=True,
+                        )
+                        hud_names_to_remove.append(hud_fl)
 
-            # --- Camera Track overrides (wireframe + AA) ---
-            original_display = None
-            original_aa = None
-            original_msaa_count = None
-            original_smooth_wire = None
-            original_editor_vis = {}
-            original_ct_wos = None
-            original_ct_shading = {}
-            ct_bg_shader_nodes = []
+                # Playblast color management. When render_raw_srgb is True
+                # the Preferences > Color Management > Playblast view
+                # transform is set to Raw (sRGB). Done here, before any
+                # pass renders, so the MM/FT composite passes get it too
+                # (they used to render before it was set). Not restored
+                # here: exports put it back with the scene snapshot, and
+                # Render Preview leaves it set, as before.
+                if render_raw_srgb:
+                    self._ensure_playblast_raw_srgb()
 
-            if camera_track_mode and model_panel and not raw_playblast:
-                if wireframe_shader and wireframe_shader_geo:
-                    # Wireframe-on-shaded with useBackground shader:
-                    # meshes become transparent (showing the camera
-                    # plate) with wireframe edges drawn on top.
-                    original_display = cmds.modelEditor(
-                        model_panel, query=True,
-                        displayAppearance=True)
+                # --- Backface culling (all playblast paths) ---
+                # Set to Full (3) on every mesh shape so back faces are
+                # culled in wireframe, shaded, and textured views alike.
+                original_culling = {}
+                if not raw_playblast:
+                    # noIntermediate: orig/intermediate shapes never draw,
+                    # so toggling them only churns VP2 state.  Skip meshes
+                    # already at Full -- each setAttr dirties the viewport.
+                    for mesh in (cmds.ls(
+                            type="mesh", long=True,
+                            noIntermediate=True) or []):
+                        try:
+                            val = cmds.getAttr(
+                                mesh + ".backfaceCulling")
+                            if val != 3:
+                                original_culling[mesh] = val
+                                cmds.setAttr(
+                                    mesh + ".backfaceCulling", 3)
+                        except Exception:
+                            pass
+
+
+                # --- Camera Track overrides (wireframe + AA) ---
+                original_display = None
+                original_aa = None
+                original_msaa_count = None
+                original_smooth_wire = None
+                original_editor_vis = {}
+                original_ct_wos = None
+                original_ct_shading = {}
+                ct_bg_shader_nodes = []
+
+                if camera_track_mode and model_panel and not raw_playblast:
+                    if wireframe_shader and wireframe_shader_geo:
+                        # Wireframe-on-shaded with useBackground shader:
+                        # meshes become transparent (showing the camera
+                        # plate) with wireframe edges drawn on top.
+                        original_display = cmds.modelEditor(
+                            model_panel, query=True,
+                            displayAppearance=True)
+                        cmds.modelEditor(
+                            model_panel, edit=True,
+                            displayAppearance="smoothShaded")
+                        original_ct_wos = cmds.modelEditor(
+                            model_panel, query=True,
+                            wireframeOnShaded=True)
+                        cmds.modelEditor(
+                            model_panel, edit=True,
+                            wireframeOnShaded=True)
+
+                        # Create useBackground shader
+                        bg_shader = cmds.shadingNode(
+                            "useBackground", asShader=True,
+                            name="mme_ctBgShader_mtl")
+                        ct_bg_shader_nodes.append(bg_shader)
+                        bg_sg = cmds.sets(
+                            renderable=True, noSurfaceShader=True,
+                            empty=True, name="mme_ctBgShader_SG")
+                        ct_bg_shader_nodes.append(bg_sg)
+                        cmds.connectAttr(
+                            "{}.outColor".format(bg_shader),
+                            "{}.surfaceShader".format(bg_sg),
+                            force=True)
+
+                        # Collect meshes and save original shading
+                        ct_meshes = []
+                        wf_geo_list = wireframe_shader_geo or []
+                        if isinstance(wf_geo_list, str):
+                            wf_geo_list = [wf_geo_list]
+                        for geo_node in wf_geo_list:
+                            if geo_node and cmds.objExists(geo_node):
+                                descendants = cmds.listRelatives(
+                                    geo_node, allDescendents=True,
+                                    type="mesh", fullPath=True) or []
+                                for m in descendants:
+                                    try:
+                                        if not cmds.getAttr(
+                                                m + ".intermediateObject"):
+                                            ct_meshes.append(m)
+                                    except Exception:
+                                        pass
+                        ct_transforms = list(set(
+                            cmds.listRelatives(
+                                ct_meshes, parent=True,
+                                fullPath=True) or []
+                        )) if ct_meshes else []
+
+                        for mesh in ct_meshes:
+                            try:
+                                original_ct_shading[mesh] = \
+                                    Exporter._shading_assignments(mesh)
+                            except Exception:
+                                pass
+
+                        # Assign useBackground shader
+                        if ct_transforms:
+                            cmds.select(ct_transforms, replace=True)
+                            cmds.hyperShade(assign=bg_shader)
+                            cmds.select(clear=True)
+                            # Force VP2/OGS to apply the swap before
+                            # playblast starts; otherwise frame 1 can
+                            # render with the original shader still
+                            # bound, producing a bright shaded pop.
+                            try:
+                                cmds.ogs(reset=True)
+                                cmds.refresh(force=True)
+                            except Exception:
+                                pass
+                    else:
+                        # Default camera track mode: pure wireframe display
+                        original_display = cmds.modelEditor(
+                            model_panel, query=True,
+                            displayAppearance=True)
+                        if original_display != "wireframe":
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                displayAppearance="wireframe")
+
+                    # Anti-aliasing
+                    try:
+                        original_aa = cmds.getAttr(
+                            "hardwareRenderingGlobals.multiSampleEnable")
+                        cmds.setAttr(
+                            "hardwareRenderingGlobals.multiSampleEnable", True)
+                    except Exception:
+                        pass
+                    try:
+                        original_msaa_count = cmds.getAttr(
+                            "hardwareRenderingGlobals.multiSampleCount")
+                        cmds.setAttr(
+                            "hardwareRenderingGlobals.multiSampleCount",
+                            16 if msaa_16 else 8)
+                    except Exception:
+                        pass
+                    try:
+                        original_smooth_wire = cmds.modelEditor(
+                            model_panel, query=True, smoothWireframe=True)
+                        cmds.modelEditor(
+                            model_panel, edit=True, smoothWireframe=True)
+                    except Exception:
+                        pass
+
+                    # Ensure geometry types are visible
+                    for flag in ("polymeshes", "nurbsSurfaces",
+                                 "subdivSurfaces"):
+                        try:
+                            original_editor_vis[flag] = cmds.modelEditor(
+                                model_panel, query=True, **{flag: True})
+                            cmds.modelEditor(
+                                model_panel, edit=True, **{flag: True})
+                        except Exception:
+                            pass
+
+                # --- Matchmove overrides ---
+                original_layer_vis = {}
+                original_layer_playback = {}
+                original_isolate_state = False
+                original_mm_display = None
+                original_mm_wos = None
+                original_mm_smooth_wire = None
+                original_mm_aa = None
+                original_mm_msaa_count = None
+                original_mm_motion_blur = None
+                original_shading = {}
+                checker_nodes = []
+                original_display_textures = None
+                original_display_lights = None
+                original_use_default_mtl = None
+                original_image_plane = None
+                original_nurbs_curves = None
+                original_shadows = None
+                mm_meshes = []
+                holdout_meshes = []
+                holdout_shading = {}
+                holdout_vis = {}
+                composite_rendered = False
+                composite_error = None
+                auto_qc_crown = None
+                has_crown_pass = False
+                has_wireframe_pass = False
+
+                if matchmove_geo and model_panel and not raw_playblast:
+                    # 1. Force all display layers visible so nothing is
+                    #    hidden by layer overrides during the playblast.
+                    for layer in (cmds.ls(type="displayLayer") or []):
+                        if layer == "defaultLayer":
+                            continue
+                        try:
+                            original_layer_vis[layer] = cmds.getAttr(
+                                layer + ".visibility")
+                            cmds.setAttr(layer + ".visibility", True)
+                        except Exception:
+                            pass
+                        try:
+                            original_layer_playback[layer] = cmds.getAttr(
+                                layer + ".hideOnPlayback")
+                            cmds.setAttr(layer + ".hideOnPlayback", False)
+                        except Exception:
+                            pass
+
+                    # 2. Isolate select  -- show only the animated geo roots,
+                    #    the camera, and its image planes.
+                    original_isolate_state = cmds.isolateSelect(
+                        model_panel, query=True, state=True)
+                    original_isolate_members = Exporter._isolate_members(
+                        model_panel)
+                    cmds.isolateSelect(model_panel, state=True)
+                    Exporter._set_isolate_members(model_panel, [])
+                    for geo_root in matchmove_geo:
+                        cmds.isolateSelect(
+                            model_panel, addDagObject=geo_root)
+                    # Static geo rides along as a holdout (see 6b below).
+                    for geo_root in holdout_geo:
+                        try:
+                            cmds.isolateSelect(
+                                model_panel, addDagObject=geo_root)
+                        except Exception:
+                            pass
+                    # Add the camera and its image planes so the
+                    # plate sequence is visible in the background.
+                    if camera:
+                        try:
+                            cmds.isolateSelect(
+                                model_panel, addDagObject=camera)
+                        except Exception:
+                            pass
+                        cam_shapes = cmds.listRelatives(
+                            camera, shapes=True, type="camera") or []
+                        for cs in cam_shapes:
+                            img_planes = cmds.listConnections(
+                                cs + ".imagePlane",
+                                type="imagePlane") or []
+                            for ip in img_planes:
+                                try:
+                                    cmds.isolateSelect(
+                                        model_panel, addDagObject=ip)
+                                except Exception:
+                                    pass
+
+                    # 3. Enable image planes on the viewport
+                    original_image_plane = cmds.modelEditor(
+                        model_panel, query=True, imagePlane=True)
+                    cmds.modelEditor(
+                        model_panel, edit=True, imagePlane=True)
+
+                    # 3b. QC spline crown (Face Track only)
+                    original_nurbs_curves = cmds.modelEditor(
+                        model_panel, query=True, nurbsCurves=True)
+                    if face_track_mode and cmds.objExists("QC_head_GRP"):
+                        try:
+                            cmds.delete("QC_head_GRP")
+                        except Exception:
+                            pass
+                    if face_track_mode:
+                        # Create one crown per face mesh.  Each picker
+                        # slot may hold a group  -- find the actual
+                        # animated mesh transform inside it.  All crowns
+                        # are parented under a single QC_head_GRP
+                        # container so the downstream render-pass and
+                        # visibility logic (which keys off QC_head_GRP)
+                        # picks up every crown.
+                        #
+                        # Evaluate geometry at the frame we are about to
+                        # render BEFORE measuring bounding boxes.  A head
+                        # whose face-track solve doesn't cover the scene's
+                        # current frame reports an empty (inverted) bbox,
+                        # which would silently drop its crown.
+                        try:
+                            cmds.currentTime(int(start_frame), edit=True)
+                        except Exception:
+                            pass
+                        # Resolve the best crown target per face mesh: a
+                        # non-intermediate mesh transform with a valid
+                        # (non-empty) world bounding box.  A head can carry
+                        # more than one mesh, so pick the largest rather
+                        # than the first one found.
+                        crown_targets = []
+                        for face_mesh in matchmove_geo:
+                            if not (face_mesh and cmds.objExists(face_mesh)):
+                                continue
+                            # Resolve to a unique long name so the
+                            # per-crown selection below is never ambiguous
+                            # (a short/duplicate name would select more
+                            # than one node and abort crown creation).
+                            long_names = cmds.ls(
+                                face_mesh, long=True) or [face_mesh]
+                            node = long_names[0]
+                            # Gather candidate transforms that carry a
+                            # renderable (non-intermediate) mesh shape.
+                            candidates = []
+                            direct = cmds.listRelatives(
+                                node, shapes=True, type="mesh",
+                                fullPath=True) or []
+                            if any(not cmds.getAttr(s + ".intermediateObject")
+                                   for s in direct):
+                                candidates.append(node)
+                            else:
+                                descendants = cmds.listRelatives(
+                                    node, allDescendents=True,
+                                    type="transform",
+                                    fullPath=True) or []
+                                for desc in descendants:
+                                    dshapes = cmds.listRelatives(
+                                        desc, shapes=True, type="mesh",
+                                        fullPath=True) or []
+                                    if any(not cmds.getAttr(
+                                            s + ".intermediateObject")
+                                           for s in dshapes):
+                                        candidates.append(desc)
+                            # Pick the candidate with the largest valid
+                            # world bbox (skips empty/inverted boxes).
+                            best = None
+                            best_span = 1e-4
+                            for cand in candidates:
+                                try:
+                                    bb = cmds.exactWorldBoundingBox(cand)
+                                    span = max(bb[3] - bb[0],
+                                               bb[5] - bb[2])
+                                except Exception:
+                                    continue
+                                if span > best_span:
+                                    best_span = span
+                                    best = cand
+                            if best:
+                                crown_targets.append(best)
+                                sys.stderr.write(
+                                    LOG_PREFIX + " QC crown target for "
+                                    "{} -> {} (bbox span {:.4f})\n".format(
+                                        node, best, best_span))
+                            else:
+                                sys.stderr.write(
+                                    LOG_PREFIX + " No valid crown target "
+                                    "under {} -- all candidate meshes have "
+                                    "an empty bounding box at frame {}\n"
+                                    .format(node, int(start_frame)))
+                        if crown_targets:
+                            # Build each crown in its own try/except so one
+                            # bad head can't prevent crowns on the others.
+                            container = None
+                            made = 0
+                            for idx, tgt in enumerate(crown_targets):
+                                try:
+                                    if container is None:
+                                        container = cmds.group(
+                                            em=True, name="QC_head_GRP")
+                                    cmds.select(tgt, replace=True)
+                                    grp, _ = create_qc_crown_from_mesh(
+                                        name="QC_headCrown{}".format(
+                                            idx + 1))
+                                    # Reparent under the container; it
+                                    # sits at the world origin (identity),
+                                    # so the parent constraint keeps the
+                                    # crown locked to its mesh.
+                                    cmds.parent(grp, container)
+                                    made += 1
+                                    sys.stderr.write(
+                                        LOG_PREFIX + " QC crown {} created "
+                                        "for {}\n".format(idx + 1, tgt))
+                                except Exception as e:
+                                    sys.stderr.write(
+                                        LOG_PREFIX + " QC crown for {} "
+                                        "FAILED: {}\n".format(tgt, e))
+                            if container and cmds.objExists(container):
+                                auto_qc_crown = container
+                            cmds.select(clear=True)
+                            sys.stderr.write(
+                                LOG_PREFIX + " Auto-created QC_head_GRP "
+                                "with {}/{} crown(s)\n".format(
+                                    made, len(crown_targets)))
+                    if (cmds.objExists("QC_head_GRP")
+                            and cmds.listRelatives(
+                                "QC_head_GRP", allDescendents=True,
+                                type="nurbsCurve")):
+                        cmds.modelEditor(
+                            model_panel, edit=True, nurbsCurves=True)
+                        cmds.isolateSelect(
+                            model_panel, addDagObject="QC_head_GRP")
+                    else:
+                        cmds.modelEditor(
+                            model_panel, edit=True, nurbsCurves=False)
+
+                    # 4. Smooth shaded, no wireframe overlay
+                    original_mm_display = cmds.modelEditor(
+                        model_panel, query=True, displayAppearance=True)
                     cmds.modelEditor(
                         model_panel, edit=True,
                         displayAppearance="smoothShaded")
-                    original_ct_wos = cmds.modelEditor(
-                        model_panel, query=True,
-                        wireframeOnShaded=True)
+                    original_mm_wos = cmds.modelEditor(
+                        model_panel, query=True, wireframeOnShaded=True)
                     cmds.modelEditor(
-                        model_panel, edit=True,
-                        wireframeOnShaded=True)
+                        model_panel, edit=True, wireframeOnShaded=False)
 
-                    # Create useBackground shader
-                    bg_shader = cmds.shadingNode(
-                        "useBackground", asShader=True,
-                        name="mme_ctBgShader_mtl")
-                    ct_bg_shader_nodes.append(bg_shader)
-                    bg_sg = cmds.sets(
-                        renderable=True, noSurfaceShader=True,
-                        empty=True, name="mme_ctBgShader_SG")
-                    ct_bg_shader_nodes.append(bg_sg)
-                    cmds.connectAttr(
-                        "{}.outColor".format(bg_shader),
-                        "{}.surfaceShader".format(bg_sg),
-                        force=True)
+                    # 5. Smooth wireframe + MSAA 16 + motion blur
+                    try:
+                        original_mm_smooth_wire = cmds.modelEditor(
+                            model_panel, query=True, smoothWireframe=True)
+                        cmds.modelEditor(
+                            model_panel, edit=True, smoothWireframe=True)
+                    except Exception:
+                        pass
+                    try:
+                        original_mm_aa = cmds.getAttr(
+                            "hardwareRenderingGlobals.multiSampleEnable")
+                        cmds.setAttr(
+                            "hardwareRenderingGlobals.multiSampleEnable", True)
+                    except Exception:
+                        pass
+                    try:
+                        original_mm_msaa_count = cmds.getAttr(
+                            "hardwareRenderingGlobals.multiSampleCount")
+                        cmds.setAttr(
+                            "hardwareRenderingGlobals.multiSampleCount",
+                            16 if msaa_16 else 8)
+                    except Exception:
+                        pass
+                    try:
+                        original_mm_motion_blur = cmds.getAttr(
+                            "hardwareRenderingGlobals.motionBlurEnable")
+                        cmds.setAttr(
+                            "hardwareRenderingGlobals.motionBlurEnable",
+                            motion_blur)
+                    except Exception:
+                        pass
 
-                    # Collect meshes and save original shading
-                    ct_meshes = []
-                    wf_geo_list = wireframe_shader_geo or []
-                    if isinstance(wf_geo_list, str):
-                        wf_geo_list = [wf_geo_list]
-                    for geo_node in wf_geo_list:
-                        if geo_node and cmds.objExists(geo_node):
+                    # 6. Collect meshes and save original shading
+                    try:
+                        for geo_root in matchmove_geo:
                             descendants = cmds.listRelatives(
-                                geo_node, allDescendents=True,
+                                geo_root, allDescendents=True,
                                 type="mesh", fullPath=True) or []
                             for m in descendants:
                                 try:
                                     if not cmds.getAttr(
                                             m + ".intermediateObject"):
-                                        ct_meshes.append(m)
+                                        mm_meshes.append(m)
                                 except Exception:
                                     pass
-                    ct_transforms = list(set(
-                        cmds.listRelatives(
-                            ct_meshes, parent=True,
-                            fullPath=True) or []
-                    )) if ct_meshes else []
-
-                    for mesh in ct_meshes:
-                        try:
-                            sgs = cmds.listConnections(
-                                mesh, type="shadingEngine") or []
-                            if sgs:
-                                original_ct_shading[mesh] = sgs[0]
-                        except Exception:
-                            pass
-
-                    # Assign useBackground shader
-                    if ct_transforms:
-                        cmds.select(ct_transforms, replace=True)
-                        cmds.hyperShade(assign=bg_shader)
-                        cmds.select(clear=True)
-                        # Force VP2/OGS to apply the swap before
-                        # playblast starts; otherwise frame 1 can
-                        # render with the original shader still
-                        # bound, producing a bright shaded pop.
-                        try:
-                            cmds.ogs(reset=True)
-                            cmds.refresh(force=True)
-                        except Exception:
-                            pass
-                else:
-                    # Default camera track mode: pure wireframe display
-                    original_display = cmds.modelEditor(
-                        model_panel, query=True,
-                        displayAppearance=True)
-                    if original_display != "wireframe":
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            displayAppearance="wireframe")
-
-                # Anti-aliasing
-                try:
-                    original_aa = cmds.getAttr(
-                        "hardwareRenderingGlobals.multiSampleEnable")
-                    cmds.setAttr(
-                        "hardwareRenderingGlobals.multiSampleEnable", True)
-                except Exception:
-                    pass
-                try:
-                    original_msaa_count = cmds.getAttr(
-                        "hardwareRenderingGlobals.multiSampleCount")
-                    cmds.setAttr(
-                        "hardwareRenderingGlobals.multiSampleCount",
-                        16 if msaa_16 else 8)
-                except Exception:
-                    pass
-                try:
-                    original_smooth_wire = cmds.modelEditor(
-                        model_panel, query=True, smoothWireframe=True)
-                    cmds.modelEditor(
-                        model_panel, edit=True, smoothWireframe=True)
-                except Exception:
-                    pass
-
-                # Ensure geometry types are visible
-                for flag in ("polymeshes", "nurbsSurfaces",
-                             "subdivSurfaces"):
-                    try:
-                        original_editor_vis[flag] = cmds.modelEditor(
-                            model_panel, query=True, **{flag: True})
-                        cmds.modelEditor(
-                            model_panel, edit=True, **{flag: True})
-                    except Exception:
-                        pass
-
-            # --- Matchmove overrides ---
-            original_layer_vis = {}
-            original_layer_playback = {}
-            original_isolate_state = False
-            original_mm_display = None
-            original_mm_wos = None
-            original_mm_smooth_wire = None
-            original_mm_aa = None
-            original_mm_msaa_count = None
-            original_mm_motion_blur = None
-            original_shading = {}
-            checker_nodes = []
-            original_display_textures = None
-            original_display_lights = None
-            original_use_default_mtl = None
-            original_image_plane = None
-            original_nurbs_curves = None
-            original_shadows = None
-            mm_meshes = []
-            holdout_meshes = []
-            holdout_shading = {}
-            holdout_vis = {}
-            composite_rendered = False
-            auto_qc_crown = None
-            has_crown_pass = False
-            has_wireframe_pass = False
-
-            if matchmove_geo and model_panel and not raw_playblast:
-                # 1. Force all display layers visible so nothing is
-                #    hidden by layer overrides during the playblast.
-                for layer in (cmds.ls(type="displayLayer") or []):
-                    if layer == "defaultLayer":
-                        continue
-                    try:
-                        original_layer_vis[layer] = cmds.getAttr(
-                            layer + ".visibility")
-                        cmds.setAttr(layer + ".visibility", True)
-                    except Exception:
-                        pass
-                    try:
-                        original_layer_playback[layer] = cmds.getAttr(
-                            layer + ".hideOnPlayback")
-                        cmds.setAttr(layer + ".hideOnPlayback", False)
-                    except Exception:
-                        pass
-
-                # 2. Isolate select  -- show only the animated geo roots,
-                #    the camera, and its image planes.
-                original_isolate_state = cmds.isolateSelect(
-                    model_panel, query=True, state=True)
-                cmds.isolateSelect(model_panel, state=True)
-                for geo_root in matchmove_geo:
-                    cmds.isolateSelect(
-                        model_panel, addDagObject=geo_root)
-                # Static geo rides along as a holdout (see 6b below).
-                for geo_root in holdout_geo:
-                    try:
-                        cmds.isolateSelect(
-                            model_panel, addDagObject=geo_root)
-                    except Exception:
-                        pass
-                # Add the camera and its image planes so the
-                # plate sequence is visible in the background.
-                if camera:
-                    try:
-                        cmds.isolateSelect(
-                            model_panel, addDagObject=camera)
-                    except Exception:
-                        pass
-                    cam_shapes = cmds.listRelatives(
-                        camera, shapes=True, type="camera") or []
-                    for cs in cam_shapes:
-                        img_planes = cmds.listConnections(
-                            cs + ".imagePlane",
-                            type="imagePlane") or []
-                        for ip in img_planes:
-                            try:
-                                cmds.isolateSelect(
-                                    model_panel, addDagObject=ip)
-                            except Exception:
-                                pass
-
-                # 3. Enable image planes on the viewport
-                original_image_plane = cmds.modelEditor(
-                    model_panel, query=True, imagePlane=True)
-                cmds.modelEditor(
-                    model_panel, edit=True, imagePlane=True)
-
-                # 3b. QC spline crown (Face Track only)
-                original_nurbs_curves = cmds.modelEditor(
-                    model_panel, query=True, nurbsCurves=True)
-                if face_track_mode and cmds.objExists("QC_head_GRP"):
-                    try:
-                        cmds.delete("QC_head_GRP")
-                    except Exception:
-                        pass
-                if face_track_mode:
-                    # Create one crown per face mesh.  Each picker
-                    # slot may hold a group  -- find the actual
-                    # animated mesh transform inside it.  All crowns
-                    # are parented under a single QC_head_GRP
-                    # container so the downstream render-pass and
-                    # visibility logic (which keys off QC_head_GRP)
-                    # picks up every crown.
-                    #
-                    # Evaluate geometry at the frame we are about to
-                    # render BEFORE measuring bounding boxes.  A head
-                    # whose face-track solve doesn't cover the scene's
-                    # current frame reports an empty (inverted) bbox,
-                    # which would silently drop its crown.
-                    try:
-                        cmds.currentTime(int(start_frame), edit=True)
-                    except Exception:
-                        pass
-                    # Resolve the best crown target per face mesh: a
-                    # non-intermediate mesh transform with a valid
-                    # (non-empty) world bounding box.  A head can carry
-                    # more than one mesh, so pick the largest rather
-                    # than the first one found.
-                    crown_targets = []
-                    for face_mesh in matchmove_geo:
-                        if not (face_mesh and cmds.objExists(face_mesh)):
-                            continue
-                        # Resolve to a unique long name so the
-                        # per-crown selection below is never ambiguous
-                        # (a short/duplicate name would select more
-                        # than one node and abort crown creation).
-                        long_names = cmds.ls(
-                            face_mesh, long=True) or [face_mesh]
-                        node = long_names[0]
-                        # Gather candidate transforms that carry a
-                        # renderable (non-intermediate) mesh shape.
-                        candidates = []
-                        direct = cmds.listRelatives(
-                            node, shapes=True, type="mesh",
-                            fullPath=True) or []
-                        if any(not cmds.getAttr(s + ".intermediateObject")
-                               for s in direct):
-                            candidates.append(node)
-                        else:
-                            descendants = cmds.listRelatives(
-                                node, allDescendents=True,
-                                type="transform",
-                                fullPath=True) or []
-                            for desc in descendants:
-                                dshapes = cmds.listRelatives(
-                                    desc, shapes=True, type="mesh",
-                                    fullPath=True) or []
-                                if any(not cmds.getAttr(
-                                        s + ".intermediateObject")
-                                       for s in dshapes):
-                                    candidates.append(desc)
-                        # Pick the candidate with the largest valid
-                        # world bbox (skips empty/inverted boxes).
-                        best = None
-                        best_span = 1e-4
-                        for cand in candidates:
-                            try:
-                                bb = cmds.exactWorldBoundingBox(cand)
-                                span = max(bb[3] - bb[0],
-                                           bb[5] - bb[2])
-                            except Exception:
-                                continue
-                            if span > best_span:
-                                best_span = span
-                                best = cand
-                        if best:
-                            crown_targets.append(best)
-                            sys.stderr.write(
-                                LOG_PREFIX + " QC crown target for "
-                                "{} -> {} (bbox span {:.4f})\n".format(
-                                    node, best, best_span))
-                        else:
-                            sys.stderr.write(
-                                LOG_PREFIX + " No valid crown target "
-                                "under {} -- all candidate meshes have "
-                                "an empty bounding box at frame {}\n"
-                                .format(node, int(start_frame)))
-                    if crown_targets:
-                        # Build each crown in its own try/except so one
-                        # bad head can't prevent crowns on the others.
-                        container = None
-                        made = 0
-                        for idx, tgt in enumerate(crown_targets):
-                            try:
-                                if container is None:
-                                    container = cmds.group(
-                                        em=True, name="QC_head_GRP")
-                                cmds.select(tgt, replace=True)
-                                grp, _ = create_qc_crown_from_mesh(
-                                    name="QC_headCrown{}".format(
-                                        idx + 1))
-                                # Reparent under the container; it
-                                # sits at the world origin (identity),
-                                # so the parent constraint keeps the
-                                # crown locked to its mesh.
-                                cmds.parent(grp, container)
-                                made += 1
-                                sys.stderr.write(
-                                    LOG_PREFIX + " QC crown {} created "
-                                    "for {}\n".format(idx + 1, tgt))
-                            except Exception as e:
-                                sys.stderr.write(
-                                    LOG_PREFIX + " QC crown for {} "
-                                    "FAILED: {}\n".format(tgt, e))
-                        if container and cmds.objExists(container):
-                            auto_qc_crown = container
-                        cmds.select(clear=True)
-                        sys.stderr.write(
-                            LOG_PREFIX + " Auto-created QC_head_GRP "
-                            "with {}/{} crown(s)\n".format(
-                                made, len(crown_targets)))
-                if (cmds.objExists("QC_head_GRP")
-                        and cmds.listRelatives(
-                            "QC_head_GRP", allDescendents=True,
-                            type="nurbsCurve")):
-                    cmds.modelEditor(
-                        model_panel, edit=True, nurbsCurves=True)
-                    cmds.isolateSelect(
-                        model_panel, addDagObject="QC_head_GRP")
-                else:
-                    cmds.modelEditor(
-                        model_panel, edit=True, nurbsCurves=False)
-
-                # 4. Smooth shaded, no wireframe overlay
-                original_mm_display = cmds.modelEditor(
-                    model_panel, query=True, displayAppearance=True)
-                cmds.modelEditor(
-                    model_panel, edit=True,
-                    displayAppearance="smoothShaded")
-                original_mm_wos = cmds.modelEditor(
-                    model_panel, query=True, wireframeOnShaded=True)
-                cmds.modelEditor(
-                    model_panel, edit=True, wireframeOnShaded=False)
-
-                # 5. Smooth wireframe + MSAA 16 + motion blur
-                try:
-                    original_mm_smooth_wire = cmds.modelEditor(
-                        model_panel, query=True, smoothWireframe=True)
-                    cmds.modelEditor(
-                        model_panel, edit=True, smoothWireframe=True)
-                except Exception:
-                    pass
-                try:
-                    original_mm_aa = cmds.getAttr(
-                        "hardwareRenderingGlobals.multiSampleEnable")
-                    cmds.setAttr(
-                        "hardwareRenderingGlobals.multiSampleEnable", True)
-                except Exception:
-                    pass
-                try:
-                    original_mm_msaa_count = cmds.getAttr(
-                        "hardwareRenderingGlobals.multiSampleCount")
-                    cmds.setAttr(
-                        "hardwareRenderingGlobals.multiSampleCount",
-                        16 if msaa_16 else 8)
-                except Exception:
-                    pass
-                try:
-                    original_mm_motion_blur = cmds.getAttr(
-                        "hardwareRenderingGlobals.motionBlurEnable")
-                    cmds.setAttr(
-                        "hardwareRenderingGlobals.motionBlurEnable",
-                        motion_blur)
-                except Exception:
-                    pass
-
-                # 6. Collect meshes and save original shading
-                try:
-                    for geo_root in matchmove_geo:
-                        descendants = cmds.listRelatives(
-                            geo_root, allDescendents=True,
-                            type="mesh", fullPath=True) or []
-                        for m in descendants:
-                            try:
-                                if not cmds.getAttr(
-                                        m + ".intermediateObject"):
-                                    mm_meshes.append(m)
-                            except Exception:
-                                pass
-                    mm_transforms = list(set(
-                        cmds.listRelatives(
-                            mm_meshes, parent=True,
-                            fullPath=True) or []
-                    )) if mm_meshes else []
-
-                    sys.stderr.write(
-                        LOG_PREFIX + " Composite: {} meshes, "
-                        "{} transforms found\n".format(
-                            len(mm_meshes), len(mm_transforms)))
-
-                    for mesh in mm_meshes:
-                        try:
-                            sgs = cmds.listConnections(
-                                mesh, type="shadingEngine") or []
-                            if sgs:
-                                original_shading[mesh] = sgs[0]
-                        except Exception:
-                            pass
-
-                    # 6b. Holdout geo  -- the Static Geo picks.  A
-                    # useBackground shader makes these meshes render as
-                    # whatever is behind the viewport (the plate in the
-                    # single-pass view, black in the composite passes)
-                    # while still writing depth, so set geo in front of
-                    # the character cuts it away in BOTH the color and
-                    # the matte pass and the plate shows through.  The
-                    # per-pass shading swaps below all key off
-                    # mm_transforms, so the holdout keeps this shader
-                    # for every pass; the finally puts the original
-                    # shading engines back.
-                    for geo_root in holdout_geo:
-                        descendants = cmds.listRelatives(
-                            geo_root, allDescendents=True,
-                            type="mesh", fullPath=True) or []
-                        for m in descendants:
-                            try:
-                                if not cmds.getAttr(
-                                        m + ".intermediateObject"):
-                                    holdout_meshes.append(m)
-                            except Exception:
-                                pass
-                    if holdout_meshes:
-                        holdout_transforms = list(set(
+                        mm_transforms = list(set(
                             cmds.listRelatives(
-                                holdout_meshes, parent=True,
-                                fullPath=True) or []))
-                        for mesh in holdout_meshes:
-                            try:
-                                sgs = cmds.listConnections(
-                                    mesh, type="shadingEngine") or []
-                                if sgs:
-                                    holdout_shading[mesh] = sgs[0]
-                            except Exception:
-                                pass
-                        holdout_shader = cmds.shadingNode(
-                            "useBackground", asShader=True,
-                            name="mme_holdout_mtl")
-                        checker_nodes.append(holdout_shader)
-                        holdout_sg = cmds.sets(
-                            renderable=True, noSurfaceShader=True,
-                            empty=True, name="mme_holdout_SG")
-                        checker_nodes.append(holdout_sg)
-                        cmds.connectAttr(
-                            "{}.outColor".format(holdout_shader),
-                            "{}.surfaceShader".format(holdout_sg),
-                            force=True)
-                        if holdout_transforms:
-                            cmds.select(
-                                holdout_transforms, replace=True)
-                            cmds.hyperShade(assign=holdout_shader)
-                            cmds.select(clear=True)
+                                mm_meshes, parent=True,
+                                fullPath=True) or []
+                        )) if mm_meshes else []
+
                         sys.stderr.write(
-                            LOG_PREFIX + " Holdout: useBackground on "
-                            "{} mesh(es) under {} static geo "
-                            "root(s)\n".format(
-                                len(holdout_meshes), len(holdout_geo)))
+                            LOG_PREFIX + " Composite: {} meshes, "
+                            "{} transforms found\n".format(
+                                len(mm_meshes), len(mm_transforms)))
 
-                    # Check ffmpeg + composite paths for multi-pass
-                    use_composite = (
-                        bool(self._find_ffmpeg())
-                        and composite_plate_path
-                        and composite_color_path
-                        and composite_matte_path)
-                    if not use_composite:
-                        # Only log when composite was expected but
-                        # unavailable (not during single-frame preview
-                        # where composite paths are intentionally
-                        # omitted).
-                        if (composite_plate_path or composite_color_path
-                                or composite_matte_path):
-                            if not self._find_ffmpeg():
-                                sys.stderr.write(
-                                    LOG_PREFIX + " ffmpeg not found  -- falling "
-                                    "back to single-pass checker "
-                                    "overlay\n")
-                                self.log(
-                                    "ffmpeg not found  -- using "
-                                    "single-pass checker overlay.")
-                            else:
-                                sys.stderr.write(
-                                    LOG_PREFIX + " Composite paths incomplete "
-                                    " -- falling back to single-pass "
-                                    "checker overlay\n")
-
-                    if use_composite:
-                        # --- Multi-pass composite mode ---
-                        # Save original background colors
-                        original_bg = cmds.displayRGBColor(
-                            "background", query=True)
-                        original_bg_top = cmds.displayRGBColor(
-                            "backgroundTop", query=True)
-                        original_bg_bottom = cmds.displayRGBColor(
-                            "backgroundBottom", query=True)
-                        original_gradient = cmds.displayPref(
-                            query=True, displayGradient=True)
-
-                        # Disable useDefaultMaterial
-                        original_use_default_mtl = cmds.modelEditor(
-                            model_panel, query=True,
-                            useDefaultMaterial=True)
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            useDefaultMaterial=False)
-
-                        # Enable textured display with default light
-                        original_display_textures = cmds.modelEditor(
-                            model_panel, query=True,
-                            displayTextures=True)
-                        original_display_lights = cmds.modelEditor(
-                            model_panel, query=True,
-                            displayLights=True)
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            displayTextures=True,
-                            displayLights="default")
-
-                        # Create temp directories
-                        composite_plate_dir = os.path.dirname(
-                            composite_plate_path)
-                        composite_color_dir = os.path.dirname(
-                            composite_color_path)
-                        composite_matte_dir = os.path.dirname(
-                            composite_matte_path)
-                        for d in (composite_plate_dir,
-                                  composite_color_dir,
-                                  composite_matte_dir):
-                            if not os.path.exists(d):
-                                os.makedirs(d)
-
-                        # --- Pass 1: Plate (background only) ---
-                        # HUD is rendered on the plate pass (bottom
-                        # layer) so frame/FL text is visible in the
-                        # final composite.  Color and matte passes
-                        # use showOrnaments=False for clean keying.
-                        self._trace("Rendering plate pass...")
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            imagePlane=True, polymeshes=False,
-                            nurbsSurfaces=False,
-                            subdivSurfaces=False,
-                            nurbsCurves=False)
-                        cmds.refresh(force=True)
-                        cmds.playblast(
-                            filename=composite_plate_path,
-                            format="image",
-                            compression="png",
-                            startTime=start_frame,
-                            endTime=end_frame,
-                            forceOverwrite=True,
-                            sequenceTime=False,
-                            clearCache=True,
-                            viewer=False,
-                            showOrnaments=False,
-                            framePadding=4,
-                            percent=100,
-                            quality=100,
-                            widthHeight=[pb_width, pb_height],
-                        )
-
-                        # --- Pass 2: Solid Color Mesh ---
-                        self._trace("Rendering color pass...")
-                        # Black background, no gradient
-                        cmds.displayRGBColor(
-                            "background", 0, 0, 0)
-                        cmds.displayRGBColor(
-                            "backgroundTop", 0, 0, 0)
-                        cmds.displayRGBColor(
-                            "backgroundBottom", 0, 0, 0)
-                        cmds.displayPref(displayGradient=False)
-
-                        # Flat lighting  -- no viewport shading or
-                        # shadows so self-shadowing doesn't affect
-                        # the composite.
-                        original_shadows = cmds.modelEditor(
-                            model_panel, query=True, shadows=True)
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            displayLights="flat",
-                            shadows=False)
-
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            imagePlane=False, polymeshes=True,
-                            nurbsSurfaces=True,
-                            subdivSurfaces=True,
-                            nurbsCurves=False)
-
-                        # Create solid Lambert
-                        solid_lambert = cmds.shadingNode(
-                            "lambert", asShader=True,
-                            name="mme_solidColor_mtl")
-                        checker_nodes.append(solid_lambert)
-                        solid_sg = cmds.sets(
-                            renderable=True,
-                            noSurfaceShader=True,
-                            empty=True,
-                            name="mme_solidColor_SG")
-                        checker_nodes.append(solid_sg)
-                        cmds.connectAttr(
-                            "{}.outColor".format(solid_lambert),
-                            "{}.surfaceShader".format(solid_sg),
-                            force=True)
-                        chk_color = checker_color or (0.75, 0.75, 0.75)
-                        cmds.setAttr(
-                            "{}.color".format(solid_lambert),
-                            chk_color[0], chk_color[1], chk_color[2],
-                            type="double3")
-                        cmds.setAttr(
-                            "{}.transparency".format(solid_lambert),
-                            0, 0, 0, type="double3")
-
-                        if mm_transforms:
-                            cmds.select(mm_transforms, replace=True)
-                            cmds.hyperShade(assign=solid_lambert)
-                            cmds.select(clear=True)
-
-                        cmds.ogs(reset=True)
-                        cmds.refresh(force=True)
-                        cmds.playblast(
-                            filename=composite_color_path,
-                            format="image",
-                            compression="png",
-                            startTime=start_frame,
-                            endTime=end_frame,
-                            forceOverwrite=True,
-                            sequenceTime=False,
-                            clearCache=True,
-                            viewer=False,
-                            showOrnaments=False,
-                            framePadding=4,
-                            percent=100,
-                            quality=100,
-                            widthHeight=[pb_width, pb_height],
-                        )
-
-                        # Restore shading before pass 3
-                        for ms, sg in original_shading.items():
+                        for mesh in mm_meshes:
                             try:
-                                if (cmds.objExists(ms)
-                                        and cmds.objExists(sg)):
-                                    cmds.sets(
-                                        ms, edit=True,
-                                        forceElement=sg)
+                                original_shading[mesh] = \
+                                    Exporter._shading_assignments(mesh)
                             except Exception:
                                 pass
-                        # Delete solid shader
-                        for node in (solid_sg, solid_lambert):
-                            try:
-                                if cmds.objExists(node):
-                                    cmds.delete(node)
-                            except Exception:
-                                pass
-                        checker_nodes = [
-                            n for n in checker_nodes
-                            if n not in (solid_lambert, solid_sg)]
 
-                        # --- Pass 3: B&W Checker Matte ---
-                        self._trace("Rendering matte pass...")
-                        chk_lambert = cmds.shadingNode(
-                            "lambert", asShader=True,
-                            name="mme_matteCk_mtl")
-                        checker_nodes.append(chk_lambert)
-                        cmds.setAttr(
-                            "{}.transparency".format(chk_lambert),
-                            0, 0, 0, type="double3")
+                        # 6b. Holdout geo  -- the Static Geo picks.  A
+                        # useBackground shader makes these meshes render as
+                        # whatever is behind the viewport (the plate in the
+                        # single-pass view, black in the composite passes)
+                        # while still writing depth, so set geo in front of
+                        # the character cuts it away in BOTH the color and
+                        # the matte pass and the plate shows through.  The
+                        # per-pass shading swaps below all key off
+                        # mm_transforms, so the holdout keeps this shader
+                        # for every pass; the finally puts the original
+                        # shading engines back.
+                        for geo_root in holdout_geo:
+                            descendants = cmds.listRelatives(
+                                geo_root, allDescendents=True,
+                                type="mesh", fullPath=True) or []
+                            for m in descendants:
+                                try:
+                                    if not cmds.getAttr(
+                                            m + ".intermediateObject"):
+                                        holdout_meshes.append(m)
+                                except Exception:
+                                    pass
+                        if holdout_meshes:
+                            holdout_transforms = list(set(
+                                cmds.listRelatives(
+                                    holdout_meshes, parent=True,
+                                    fullPath=True) or []))
+                            for mesh in holdout_meshes:
+                                try:
+                                    holdout_shading[mesh] = \
+                                        Exporter._shading_assignments(
+                                            mesh)
+                                except Exception:
+                                    pass
+                            holdout_shader = cmds.shadingNode(
+                                "useBackground", asShader=True,
+                                name="mme_holdout_mtl")
+                            checker_nodes.append(holdout_shader)
+                            holdout_sg = cmds.sets(
+                                renderable=True, noSurfaceShader=True,
+                                empty=True, name="mme_holdout_SG")
+                            checker_nodes.append(holdout_sg)
+                            cmds.connectAttr(
+                                "{}.outColor".format(holdout_shader),
+                                "{}.surfaceShader".format(holdout_sg),
+                                force=True)
+                            if holdout_transforms:
+                                cmds.select(
+                                    holdout_transforms, replace=True)
+                                cmds.hyperShade(assign=holdout_shader)
+                                cmds.select(clear=True)
+                            sys.stderr.write(
+                                LOG_PREFIX + " Holdout: useBackground on "
+                                "{} mesh(es) under {} static geo "
+                                "root(s)\n".format(
+                                    len(holdout_meshes), len(holdout_geo)))
 
-                        chk_sg = cmds.sets(
-                            renderable=True,
-                            noSurfaceShader=True,
-                            empty=True,
-                            name="mme_matteCk_SG")
-                        checker_nodes.append(chk_sg)
-                        cmds.connectAttr(
-                            "{}.outColor".format(chk_lambert),
-                            "{}.surfaceShader".format(chk_sg),
-                            force=True)
+                        # Check ffmpeg + composite paths for multi-pass
+                        use_composite = (
+                            bool(self._find_ffmpeg())
+                            and composite_plate_path
+                            and composite_color_path
+                            and composite_matte_path)
+                        if not use_composite:
+                            # Only log when composite was expected but
+                            # unavailable (not during single-frame preview
+                            # where composite paths are intentionally
+                            # omitted).
+                            if (composite_plate_path or composite_color_path
+                                    or composite_matte_path):
+                                if not self._find_ffmpeg():
+                                    sys.stderr.write(
+                                        LOG_PREFIX + " ffmpeg not found  -- falling "
+                                        "back to single-pass checker "
+                                        "overlay\n")
+                                    self.log(
+                                        "ffmpeg not found  -- using "
+                                        "single-pass checker overlay.")
+                                else:
+                                    sys.stderr.write(
+                                        LOG_PREFIX + " Composite paths incomplete "
+                                        " -- falling back to single-pass "
+                                        "checker overlay\n")
 
-                        chk_tex = cmds.shadingNode(
-                            "checker", asTexture=True,
-                            name="mme_matteCk_tex")
-                        checker_nodes.append(chk_tex)
-                        cmds.setAttr(
-                            "{}.color1".format(chk_tex),
-                            1, 1, 1, type="double3")
-                        cmds.setAttr(
-                            "{}.color2".format(chk_tex),
-                            0, 0, 0, type="double3")
+                        if use_composite:
+                            # --- Multi-pass composite mode ---
+                            # Save original background colors
+                            original_bg = cmds.displayRGBColor(
+                                "background", query=True)
+                            original_bg_top = cmds.displayRGBColor(
+                                "backgroundTop", query=True)
+                            original_bg_bottom = cmds.displayRGBColor(
+                                "backgroundBottom", query=True)
+                            original_gradient = cmds.displayPref(
+                                query=True, displayGradient=True)
 
-                        chk_place = cmds.shadingNode(
-                            "place2dTexture", asUtility=True,
-                            name="mme_matteCk_place")
-                        checker_nodes.append(chk_place)
-                        repeat = max(1, 33 - checker_scale)
-                        cmds.setAttr(
-                            "{}.repeatU".format(chk_place), repeat)
-                        cmds.setAttr(
-                            "{}.repeatV".format(chk_place), repeat)
+                            # Disable useDefaultMaterial
+                            original_use_default_mtl = cmds.modelEditor(
+                                model_panel, query=True,
+                                useDefaultMaterial=True)
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                useDefaultMaterial=False)
 
-                        for attr in (
-                            "coverage", "translateFrame",
-                            "rotateFrame",
-                            "mirrorU", "mirrorV", "stagger",
-                            "wrapU", "wrapV", "repeatUV",
-                            "offset", "rotateUV", "noiseUV",
-                            "vertexUvOne", "vertexUvTwo",
-                            "vertexUvThree", "vertexCameraOne",
-                        ):
-                            if (cmds.attributeQuery(
-                                    attr, node=chk_place,
-                                    exists=True)
-                                    and cmds.attributeQuery(
-                                        attr, node=chk_tex,
-                                        exists=True)):
-                                cmds.connectAttr(
-                                    "{}.{}".format(
-                                        chk_place, attr),
-                                    "{}.{}".format(
-                                        chk_tex, attr),
-                                    force=True)
-                        cmds.connectAttr(
-                            "{}.outUV".format(chk_place),
-                            "{}.uvCoord".format(chk_tex),
-                            force=True)
-                        cmds.connectAttr(
-                            "{}.outUvFilterSize".format(chk_place),
-                            "{}.uvFilterSize".format(chk_tex),
-                            force=True)
-                        cmds.connectAttr(
-                            "{}.outColor".format(chk_tex),
-                            "{}.color".format(chk_lambert),
-                            force=True)
+                            # Enable textured display with default light
+                            original_display_textures = cmds.modelEditor(
+                                model_panel, query=True,
+                                displayTextures=True)
+                            original_display_lights = cmds.modelEditor(
+                                model_panel, query=True,
+                                displayLights=True)
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                displayTextures=True,
+                                displayLights="default")
 
-                        if mm_transforms:
-                            cmds.select(mm_transforms, replace=True)
-                            cmds.hyperShade(assign=chk_lambert)
-                            cmds.select(clear=True)
+                            # Create temp directories
+                            composite_plate_dir = os.path.dirname(
+                                composite_plate_path)
+                            composite_color_dir = os.path.dirname(
+                                composite_color_path)
+                            composite_matte_dir = os.path.dirname(
+                                composite_matte_path)
+                            for d in (composite_plate_dir,
+                                      composite_color_dir,
+                                      composite_matte_dir):
+                                if not os.path.exists(d):
+                                    os.makedirs(d)
 
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            nurbsCurves=False)
-                        cmds.ogs(reset=True)
-                        cmds.refresh(force=True)
-                        cmds.playblast(
-                            filename=composite_matte_path,
-                            format="image",
-                            compression="png",
-                            startTime=start_frame,
-                            endTime=end_frame,
-                            forceOverwrite=True,
-                            sequenceTime=False,
-                            clearCache=True,
-                            viewer=False,
-                            showOrnaments=False,
-                            framePadding=4,
-                            percent=100,
-                            quality=100,
-                            widthHeight=[pb_width, pb_height],
-                        )
+                            # --- Pass 1: Plate (background only) ---
+                            # HUD is rendered on the plate pass (bottom
+                            # layer) so frame/FL text is visible in the
+                            # final composite.  Color and matte passes
+                            # use showOrnaments=False for clean keying.
+                            self._trace("Rendering plate pass...")
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                imagePlane=True, polymeshes=False,
+                                nurbsSurfaces=False,
+                                subdivSurfaces=False,
+                                nurbsCurves=False)
+                            cmds.refresh(force=True)
+                            Exporter._clear_png_sequence(composite_plate_path)
+                            cmds.playblast(
+                                filename=composite_plate_path,
+                                format="image",
+                                compression="png",
+                                startTime=start_frame,
+                                endTime=end_frame,
+                                forceOverwrite=True,
+                                sequenceTime=False,
+                                clearCache=True,
+                                viewer=False,
+                                showOrnaments=False,
+                                framePadding=4,
+                                percent=100,
+                                quality=100,
+                                widthHeight=[pb_width, pb_height],
+                            )
 
-                        # --- Pass 4: Crown curves (Face Track only) ---
-                        has_crown_pass = False
-                        if (face_track_mode
-                                and cmds.objExists("QC_head_GRP")
-                                and cmds.listRelatives(
-                                    "QC_head_GRP",
-                                    allDescendents=True,
-                                    type="nurbsCurve")
-                                and composite_tmp_dir):
-                            crown_path = os.path.join(
-                                composite_tmp_dir, "crown",
-                                os.path.basename(
-                                    composite_matte_path))
-                            crown_dir = os.path.dirname(crown_path)
-                            if not os.path.exists(crown_dir):
-                                os.makedirs(crown_dir)
-                            self._trace("Rendering crown pass...")
-                            # Ensure black background for crown pass
+                            # --- Pass 2: Solid Color Mesh ---
+                            self._trace("Rendering color pass...")
+                            # Black background, no gradient
                             cmds.displayRGBColor(
                                 "background", 0, 0, 0)
                             cmds.displayRGBColor(
@@ -6487,197 +6444,177 @@ class Exporter(object):
                             cmds.displayRGBColor(
                                 "backgroundBottom", 0, 0, 0)
                             cmds.displayPref(displayGradient=False)
-                            # Re-apply display overrides for curves.
-                            # allDescendents so per-mesh crown
-                            # sub-groups under QC_head_GRP are reached.
-                            kids = cmds.listRelatives(
-                                "QC_head_GRP", allDescendents=True,
-                                type="transform", f=True) or []
-                            for k in kids:
-                                _qc_set_curve_display(
-                                    k, color_index=17,
-                                    line_width=3.0)
 
-                            # Apply useBackground shader to meshes
-                            # so they occlude the crown via depth
-                            # but render as transparent.
-                            crown_bg_shader = cmds.shadingNode(
-                                "useBackground", asShader=True,
-                                name="mme_crownBg_mtl")
-                            crown_bg_sg = cmds.sets(
+                            # Flat lighting  -- no viewport shading or
+                            # shadows so self-shadowing doesn't affect
+                            # the composite.
+                            original_shadows = cmds.modelEditor(
+                                model_panel, query=True, shadows=True)
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                displayLights="flat",
+                                shadows=False)
+
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                imagePlane=False, polymeshes=True,
+                                nurbsSurfaces=True,
+                                subdivSurfaces=True,
+                                nurbsCurves=False)
+
+                            # Create solid Lambert
+                            solid_lambert = cmds.shadingNode(
+                                "lambert", asShader=True,
+                                name="mme_solidColor_mtl")
+                            checker_nodes.append(solid_lambert)
+                            solid_sg = cmds.sets(
                                 renderable=True,
                                 noSurfaceShader=True,
                                 empty=True,
-                                name="mme_crownBg_SG")
+                                name="mme_solidColor_SG")
+                            checker_nodes.append(solid_sg)
                             cmds.connectAttr(
-                                "{}.outColor".format(
-                                    crown_bg_shader),
-                                "{}.surfaceShader".format(
-                                    crown_bg_sg),
+                                "{}.outColor".format(solid_lambert),
+                                "{}.surfaceShader".format(solid_sg),
                                 force=True)
-                            crown_orig_shading = {}
+                            chk_color = checker_color or (0.75, 0.75, 0.75)
+                            cmds.setAttr(
+                                "{}.color".format(solid_lambert),
+                                chk_color[0], chk_color[1], chk_color[2],
+                                type="double3")
+                            cmds.setAttr(
+                                "{}.transparency".format(solid_lambert),
+                                0, 0, 0, type="double3")
+
                             if mm_transforms:
-                                for mt in mm_transforms:
-                                    try:
-                                        sgs = cmds.listConnections(
-                                            mt,
-                                            type="shadingEngine"
-                                        ) or []
-                                        if sgs:
-                                            crown_orig_shading[
-                                                mt] = sgs[0]
-                                    except Exception:
-                                        pass
-                                cmds.select(
-                                    mm_transforms, replace=True)
-                                cmds.hyperShade(
-                                    assign=crown_bg_shader)
+                                cmds.select(mm_transforms, replace=True)
+                                cmds.hyperShade(assign=solid_lambert)
+                                cmds.select(clear=True)
+
+                            cmds.ogs(reset=True)
+                            cmds.refresh(force=True)
+                            Exporter._clear_png_sequence(composite_color_path)
+                            cmds.playblast(
+                                filename=composite_color_path,
+                                format="image",
+                                compression="png",
+                                startTime=start_frame,
+                                endTime=end_frame,
+                                forceOverwrite=True,
+                                sequenceTime=False,
+                                clearCache=True,
+                                viewer=False,
+                                showOrnaments=False,
+                                framePadding=4,
+                                percent=100,
+                                quality=100,
+                                widthHeight=[pb_width, pb_height],
+                            )
+
+                            # Restore shading before pass 3
+                            for saved in original_shading.values():
+                                Exporter._restore_shading_assignments(
+                                    saved)
+                            # Delete solid shader
+                            for node in (solid_sg, solid_lambert):
+                                try:
+                                    if cmds.objExists(node):
+                                        cmds.delete(node)
+                                except Exception:
+                                    pass
+                            checker_nodes = [
+                                n for n in checker_nodes
+                                if n not in (solid_lambert, solid_sg)]
+
+                            # --- Pass 3: B&W Checker Matte ---
+                            self._trace("Rendering matte pass...")
+                            chk_lambert = cmds.shadingNode(
+                                "lambert", asShader=True,
+                                name="mme_matteCk_mtl")
+                            checker_nodes.append(chk_lambert)
+                            cmds.setAttr(
+                                "{}.transparency".format(chk_lambert),
+                                0, 0, 0, type="double3")
+
+                            chk_sg = cmds.sets(
+                                renderable=True,
+                                noSurfaceShader=True,
+                                empty=True,
+                                name="mme_matteCk_SG")
+                            checker_nodes.append(chk_sg)
+                            cmds.connectAttr(
+                                "{}.outColor".format(chk_lambert),
+                                "{}.surfaceShader".format(chk_sg),
+                                force=True)
+
+                            chk_tex = cmds.shadingNode(
+                                "checker", asTexture=True,
+                                name="mme_matteCk_tex")
+                            checker_nodes.append(chk_tex)
+                            cmds.setAttr(
+                                "{}.color1".format(chk_tex),
+                                1, 1, 1, type="double3")
+                            cmds.setAttr(
+                                "{}.color2".format(chk_tex),
+                                0, 0, 0, type="double3")
+
+                            chk_place = cmds.shadingNode(
+                                "place2dTexture", asUtility=True,
+                                name="mme_matteCk_place")
+                            checker_nodes.append(chk_place)
+                            repeat = max(1, 33 - checker_scale)
+                            cmds.setAttr(
+                                "{}.repeatU".format(chk_place), repeat)
+                            cmds.setAttr(
+                                "{}.repeatV".format(chk_place), repeat)
+
+                            for attr in (
+                                "coverage", "translateFrame",
+                                "rotateFrame",
+                                "mirrorU", "mirrorV", "stagger",
+                                "wrapU", "wrapV", "repeatUV",
+                                "offset", "rotateUV", "noiseUV",
+                                "vertexUvOne", "vertexUvTwo",
+                                "vertexUvThree", "vertexCameraOne",
+                            ):
+                                if (cmds.attributeQuery(
+                                        attr, node=chk_place,
+                                        exists=True)
+                                        and cmds.attributeQuery(
+                                            attr, node=chk_tex,
+                                            exists=True)):
+                                    cmds.connectAttr(
+                                        "{}.{}".format(
+                                            chk_place, attr),
+                                        "{}.{}".format(
+                                            chk_tex, attr),
+                                        force=True)
+                            cmds.connectAttr(
+                                "{}.outUV".format(chk_place),
+                                "{}.uvCoord".format(chk_tex),
+                                force=True)
+                            cmds.connectAttr(
+                                "{}.outUvFilterSize".format(chk_place),
+                                "{}.uvFilterSize".format(chk_tex),
+                                force=True)
+                            cmds.connectAttr(
+                                "{}.outColor".format(chk_tex),
+                                "{}.color".format(chk_lambert),
+                                force=True)
+
+                            if mm_transforms:
+                                cmds.select(mm_transforms, replace=True)
+                                cmds.hyperShade(assign=chk_lambert)
                                 cmds.select(clear=True)
 
                             cmds.modelEditor(
                                 model_panel, edit=True,
-                                imagePlane=False,
-                                polymeshes=True,
-                                nurbsSurfaces=False,
-                                subdivSurfaces=False,
-                                nurbsCurves=True)
-                            # Scrub to start frame so constraints
-                            # evaluate before first frame render
-                            cmds.currentTime(
-                                int(start_frame), edit=True)
-                            cmds.ogs(reset=True)
-                            cmds.refresh(force=True)
-                            cmds.playblast(
-                                filename=crown_path,
-                                format="image",
-                                compression="png",
-                                startTime=start_frame,
-                                endTime=end_frame,
-                                forceOverwrite=True,
-                                sequenceTime=False,
-                                clearCache=True,
-                                viewer=False,
-                                showOrnaments=False,
-                                framePadding=4,
-                                percent=100,
-                                quality=100,
-                                widthHeight=[pb_width, pb_height],
-                            )
-                            has_crown_pass = True
-
-                            # Restore original shading and cleanup
-                            for mt, sg in crown_orig_shading.items():
-                                try:
-                                    if (cmds.objExists(mt)
-                                            and cmds.objExists(sg)):
-                                        cmds.sets(
-                                            mt, edit=True,
-                                            forceElement=sg)
-                                except Exception:
-                                    pass
-                            for node in (crown_bg_sg,
-                                         crown_bg_shader):
-                                try:
-                                    if cmds.objExists(node):
-                                        cmds.delete(node)
-                                except Exception:
-                                    pass
-
-                        # --- Pass 5: Wireframe Overlay (matchmove) ---
-                        # Front-facing wireframe on the character mesh,
-                        # rendered on a black background for screen-
-                        # blend compositing in ffmpeg.  useBackground
-                        # shader makes surfaces transparent while still
-                        # writing depth, so only front-facing wireframe
-                        # edges are visible.
-                        if (composite_wireframe_overlay
-                                and mm_transforms
-                                and composite_tmp_dir):
-                            wf_path = os.path.join(
-                                composite_tmp_dir, "wireframe",
-                                os.path.basename(
-                                    composite_matte_path))
-                            wf_dir = os.path.dirname(wf_path)
-                            if not os.path.exists(wf_dir):
-                                os.makedirs(wf_dir)
-                            self._trace("Rendering wireframe pass...")
-                            # The holdout geo is a matte, not something
-                            # we draw: wireframeOnShaded below would put
-                            # its edges into this overlay too, so it is
-                            # hidden for this pass.  Nothing renders
-                            # after it, so visibility is restored once,
-                            # in the finally.
-                            for root in holdout_geo:
-                                vis_attr = root + ".visibility"
-                                try:
-                                    holdout_vis[vis_attr] = cmds.getAttr(
-                                        vis_attr)
-                                    cmds.setAttr(vis_attr, False)
-                                except Exception as exc:
-                                    sys.stderr.write(
-                                        LOG_PREFIX + " Could not hide "
-                                        "{} for the wireframe pass: "
-                                        "{}\n".format(root, exc))
-                            # Ensure black background
-                            cmds.displayRGBColor(
-                                "background", 0, 0, 0)
-                            cmds.displayRGBColor(
-                                "backgroundTop", 0, 0, 0)
-                            cmds.displayRGBColor(
-                                "backgroundBottom", 0, 0, 0)
-                            cmds.displayPref(displayGradient=False)
-
-                            # Create useBackground shader
-                            wf_bg_shader = cmds.shadingNode(
-                                "useBackground", asShader=True,
-                                name="mme_mmWf_mtl")
-                            wf_bg_sg = cmds.sets(
-                                renderable=True,
-                                noSurfaceShader=True,
-                                empty=True,
-                                name="mme_mmWf_SG")
-                            cmds.connectAttr(
-                                "{}.outColor".format(wf_bg_shader),
-                                "{}.surfaceShader".format(wf_bg_sg),
-                                force=True)
-
-                            # Save current shading (checker from
-                            # matte pass) and apply useBackground
-                            wf_orig_shading = {}
-                            for mt in mm_transforms:
-                                try:
-                                    sgs = cmds.listConnections(
-                                        mt,
-                                        type="shadingEngine") or []
-                                    if sgs:
-                                        wf_orig_shading[mt] = sgs[0]
-                                except Exception:
-                                    pass
-                            cmds.select(
-                                mm_transforms, replace=True)
-                            cmds.hyperShade(assign=wf_bg_shader)
-                            cmds.select(clear=True)
-
-                            # Enable wireframe-on-shaded so the
-                            # useBackground meshes render their
-                            # wireframe edges.  The final cleanup
-                            # block restores wireframeOnShaded from
-                            # original_mm_wos.
-                            cmds.modelEditor(
-                                model_panel, edit=True,
-                                wireframeOnShaded=True)
-
-                            cmds.modelEditor(
-                                model_panel, edit=True,
-                                imagePlane=False,
-                                polymeshes=True,
-                                nurbsSurfaces=False,
-                                subdivSurfaces=False,
                                 nurbsCurves=False)
                             cmds.ogs(reset=True)
                             cmds.refresh(force=True)
+                            Exporter._clear_png_sequence(composite_matte_path)
                             cmds.playblast(
-                                filename=wf_path,
+                                filename=composite_matte_path,
                                 format="image",
                                 compression="png",
                                 startTime=start_frame,
@@ -6692,216 +6629,417 @@ class Exporter(object):
                                 quality=100,
                                 widthHeight=[pb_width, pb_height],
                             )
-                            has_wireframe_pass = True
 
-                            # Restore shading and delete shader
-                            for mt, sg in wf_orig_shading.items():
-                                try:
-                                    if (cmds.objExists(mt)
-                                            and cmds.objExists(sg)):
-                                        cmds.sets(
-                                            mt, edit=True,
-                                            forceElement=sg)
-                                except Exception:
-                                    pass
-                            for node in (wf_bg_sg, wf_bg_shader):
-                                try:
-                                    if cmds.objExists(node):
-                                        cmds.delete(node)
-                                except Exception:
-                                    pass
+                            # --- Pass 4: Crown curves (Face Track only) ---
+                            has_crown_pass = False
+                            if (face_track_mode
+                                    and cmds.objExists("QC_head_GRP")
+                                    and cmds.listRelatives(
+                                        "QC_head_GRP",
+                                        allDescendents=True,
+                                        type="nurbsCurve")
+                                    and composite_tmp_dir):
+                                crown_path = os.path.join(
+                                    composite_tmp_dir, "crown",
+                                    os.path.basename(
+                                        composite_matte_path))
+                                crown_dir = os.path.dirname(crown_path)
+                                if not os.path.exists(crown_dir):
+                                    os.makedirs(crown_dir)
+                                self._trace("Rendering crown pass...")
+                                # Ensure black background for crown pass
+                                cmds.displayRGBColor(
+                                    "background", 0, 0, 0)
+                                cmds.displayRGBColor(
+                                    "backgroundTop", 0, 0, 0)
+                                cmds.displayRGBColor(
+                                    "backgroundBottom", 0, 0, 0)
+                                cmds.displayPref(displayGradient=False)
+                                # Re-apply display overrides for curves.
+                                # allDescendents so per-mesh crown
+                                # sub-groups under QC_head_GRP are reached.
+                                kids = cmds.listRelatives(
+                                    "QC_head_GRP", allDescendents=True,
+                                    type="transform", f=True) or []
+                                for k in kids:
+                                    _qc_set_curve_display(
+                                        k, color_index=17,
+                                        line_width=3.0)
 
-                        # Restore background
-                        cmds.displayRGBColor(
-                            "background", *original_bg)
-                        cmds.displayRGBColor(
-                            "backgroundTop", *original_bg_top)
-                        cmds.displayRGBColor(
-                            "backgroundBottom", *original_bg_bottom)
-                        cmds.displayPref(
-                            displayGradient=original_gradient)
-                        original_bg = None
-                        original_bg_top = None
-                        original_bg_bottom = None
-                        original_gradient = None
-
-                        # Restore polymesh visibility for cleanup
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            imagePlane=True, polymeshes=True,
-                            nurbsSurfaces=True,
-                            subdivSurfaces=True)
-
-                        # Flag that composite renders are done;
-                        # the playblast section below will composite
-                        composite_rendered = True
-
-                    else:
-                        # --- Fallback: single-pass checker overlay ---
-                        composite_rendered = False
-
-                        chk_lambert = cmds.shadingNode(
-                            "lambert", asShader=True,
-                            name="mme_uvChecker_mtl")
-                        checker_nodes.append(chk_lambert)
-                        transp = 1.0 - (checker_opacity / 100.0)
-                        cmds.setAttr(
-                            "{}.transparency".format(chk_lambert),
-                            transp, transp, transp, type="double3")
-
-                        chk_sg = cmds.sets(
-                            renderable=True,
-                            noSurfaceShader=True,
-                            empty=True,
-                            name="mme_uvChecker_SG")
-                        checker_nodes.append(chk_sg)
-                        cmds.connectAttr(
-                            "{}.outColor".format(chk_lambert),
-                            "{}.surfaceShader".format(chk_sg),
-                            force=True)
-
-                        chk_color = checker_color or (0.75, 0.75, 0.75)
-                        chk_color2 = (
-                            chk_color[0] * 0.33,
-                            chk_color[1] * 0.33,
-                            chk_color[2] * 0.33,
-                        )
-                        chk_tex = cmds.shadingNode(
-                            "checker", asTexture=True,
-                            name="mme_uvChecker_tex")
-                        checker_nodes.append(chk_tex)
-                        cmds.setAttr(
-                            "{}.color1".format(chk_tex),
-                            chk_color[0], chk_color[1], chk_color[2],
-                            type="double3")
-                        cmds.setAttr(
-                            "{}.color2".format(chk_tex),
-                            chk_color2[0], chk_color2[1],
-                            chk_color2[2],
-                            type="double3")
-
-                        chk_place = cmds.shadingNode(
-                            "place2dTexture", asUtility=True,
-                            name="mme_uvChecker_place")
-                        checker_nodes.append(chk_place)
-                        repeat = max(1, 33 - checker_scale)
-                        cmds.setAttr(
-                            "{}.repeatU".format(chk_place), repeat)
-                        cmds.setAttr(
-                            "{}.repeatV".format(chk_place), repeat)
-
-                        for attr in (
-                            "coverage", "translateFrame",
-                            "rotateFrame",
-                            "mirrorU", "mirrorV", "stagger",
-                            "wrapU", "wrapV", "repeatUV",
-                            "offset", "rotateUV", "noiseUV",
-                            "vertexUvOne", "vertexUvTwo",
-                            "vertexUvThree", "vertexCameraOne",
-                        ):
-                            if (cmds.attributeQuery(
-                                    attr, node=chk_place,
-                                    exists=True)
-                                    and cmds.attributeQuery(
-                                        attr, node=chk_tex,
-                                        exists=True)):
+                                # Apply useBackground shader to meshes
+                                # so they occlude the crown via depth
+                                # but render as transparent.
+                                crown_bg_shader = cmds.shadingNode(
+                                    "useBackground", asShader=True,
+                                    name="mme_crownBg_mtl")
+                                crown_bg_sg = cmds.sets(
+                                    renderable=True,
+                                    noSurfaceShader=True,
+                                    empty=True,
+                                    name="mme_crownBg_SG")
+                                # Also deleted by the finally if this pass throws.
+                                checker_nodes.extend([crown_bg_shader, crown_bg_sg])
                                 cmds.connectAttr(
-                                    "{}.{}".format(
-                                        chk_place, attr),
-                                    "{}.{}".format(
-                                        chk_tex, attr),
+                                    "{}.outColor".format(
+                                        crown_bg_shader),
+                                    "{}.surfaceShader".format(
+                                        crown_bg_sg),
                                     force=True)
-                        cmds.connectAttr(
-                            "{}.outUV".format(chk_place),
-                            "{}.uvCoord".format(chk_tex),
-                            force=True)
-                        cmds.connectAttr(
-                            "{}.outUvFilterSize".format(chk_place),
-                            "{}.uvFilterSize".format(chk_tex),
-                            force=True)
-                        cmds.connectAttr(
-                            "{}.outColor".format(chk_tex),
-                            "{}.color".format(chk_lambert),
-                            force=True)
+                                crown_orig_shading = {}
+                                if mm_transforms:
+                                    for mt in mm_transforms:
+                                        try:
+                                            crown_orig_shading[mt] = \
+                                                Exporter._shading_assignments(
+                                                    mt)
+                                        except Exception:
+                                            pass
+                                    cmds.select(
+                                        mm_transforms, replace=True)
+                                    cmds.hyperShade(
+                                        assign=crown_bg_shader)
+                                    cmds.select(clear=True)
 
-                        if mm_transforms:
-                            cmds.select(mm_transforms, replace=True)
-                            cmds.hyperShade(assign=chk_lambert)
-                            cmds.select(clear=True)
+                                cmds.modelEditor(
+                                    model_panel, edit=True,
+                                    imagePlane=False,
+                                    polymeshes=True,
+                                    nurbsSurfaces=False,
+                                    subdivSurfaces=False,
+                                    nurbsCurves=True)
+                                # Scrub to start frame so constraints
+                                # evaluate before first frame render
+                                cmds.currentTime(
+                                    int(start_frame), edit=True)
+                                cmds.ogs(reset=True)
+                                cmds.refresh(force=True)
+                                Exporter._clear_png_sequence(crown_path)
+                                cmds.playblast(
+                                    filename=crown_path,
+                                    format="image",
+                                    compression="png",
+                                    startTime=start_frame,
+                                    endTime=end_frame,
+                                    forceOverwrite=True,
+                                    sequenceTime=False,
+                                    clearCache=True,
+                                    viewer=False,
+                                    showOrnaments=False,
+                                    framePadding=4,
+                                    percent=100,
+                                    quality=100,
+                                    widthHeight=[pb_width, pb_height],
+                                )
+                                has_crown_pass = True
 
-                        original_use_default_mtl = cmds.modelEditor(
-                            model_panel, query=True,
-                            useDefaultMaterial=True)
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            useDefaultMaterial=False)
+                                # Restore original shading and cleanup
+                                for saved in crown_orig_shading.values():
+                                    Exporter._restore_shading_assignments(
+                                        saved)
+                                for node in (crown_bg_sg,
+                                             crown_bg_shader):
+                                    try:
+                                        if cmds.objExists(node):
+                                            cmds.delete(node)
+                                    except Exception:
+                                        pass
 
-                        original_display_textures = cmds.modelEditor(
-                            model_panel, query=True,
-                            displayTextures=True)
-                        original_display_lights = cmds.modelEditor(
-                            model_panel, query=True,
-                            displayLights=True)
-                        cmds.modelEditor(
-                            model_panel, edit=True,
-                            displayTextures=True,
-                            displayLights="default")
+                            # --- Pass 5: Wireframe Overlay (matchmove) ---
+                            # Front-facing wireframe on the character mesh,
+                            # rendered on a black background for screen-
+                            # blend compositing in ffmpeg.  useBackground
+                            # shader makes surfaces transparent while still
+                            # writing depth, so only front-facing wireframe
+                            # edges are visible.
+                            if (composite_wireframe_overlay
+                                    and mm_transforms
+                                    and composite_tmp_dir):
+                                wf_path = os.path.join(
+                                    composite_tmp_dir, "wireframe",
+                                    os.path.basename(
+                                        composite_matte_path))
+                                wf_dir = os.path.dirname(wf_path)
+                                if not os.path.exists(wf_dir):
+                                    os.makedirs(wf_dir)
+                                self._trace("Rendering wireframe pass...")
+                                # The holdout geo is a matte, not something
+                                # we draw: wireframeOnShaded below would put
+                                # its edges into this overlay too, so it is
+                                # hidden for this pass.  Nothing renders
+                                # after it, so visibility is restored once,
+                                # in the finally.
+                                for root in holdout_geo:
+                                    vis_attr = root + ".visibility"
+                                    try:
+                                        holdout_vis[vis_attr] = cmds.getAttr(
+                                            vis_attr)
+                                        cmds.setAttr(vis_attr, False)
+                                    except Exception as exc:
+                                        sys.stderr.write(
+                                            LOG_PREFIX + " Could not hide "
+                                            "{} for the wireframe pass: "
+                                            "{}\n".format(root, exc))
+                                # Ensure black background
+                                cmds.displayRGBColor(
+                                    "background", 0, 0, 0)
+                                cmds.displayRGBColor(
+                                    "backgroundTop", 0, 0, 0)
+                                cmds.displayRGBColor(
+                                    "backgroundBottom", 0, 0, 0)
+                                cmds.displayPref(displayGradient=False)
 
-                        cmds.ogs(reset=True)
-                        cmds.currentTime(
-                            cmds.currentTime(query=True))
-                        cmds.refresh(force=True)
+                                # Create useBackground shader
+                                wf_bg_shader = cmds.shadingNode(
+                                    "useBackground", asShader=True,
+                                    name="mme_mmWf_mtl")
+                                wf_bg_sg = cmds.sets(
+                                    renderable=True,
+                                    noSurfaceShader=True,
+                                    empty=True,
+                                    name="mme_mmWf_SG")
+                                # Also deleted by the finally if this pass throws.
+                                checker_nodes.extend([wf_bg_shader, wf_bg_sg])
+                                cmds.connectAttr(
+                                    "{}.outColor".format(wf_bg_shader),
+                                    "{}.surfaceShader".format(wf_bg_sg),
+                                    force=True)
 
-                except Exception as exc:
-                    self._log_error("MM/FT Checker", exc)
+                                # Save current shading (checker from
+                                # matte pass) and apply useBackground
+                                wf_orig_shading = {}
+                                for mt in mm_transforms:
+                                    try:
+                                        wf_orig_shading[mt] = \
+                                            Exporter._shading_assignments(
+                                                mt)
+                                    except Exception:
+                                        pass
+                                cmds.select(
+                                    mm_transforms, replace=True)
+                                cmds.hyperShade(assign=wf_bg_shader)
+                                cmds.select(clear=True)
 
-            # --- Flat lighting (all playblast paths) ---
-            # Skip if the composite path already saved/set displayLights
-            # (original_display_lights is not None), to avoid overwriting
-            # the correct saved value.
-            original_flat_lighting = None
-            if (not raw_playblast and model_panel
-                    and original_display_lights is None):
-                try:
-                    original_flat_lighting = cmds.modelEditor(
-                        model_panel, query=True, displayLights=True)
-                    cmds.modelEditor(
-                        model_panel, edit=True, displayLights="flat")
-                except Exception:
-                    pass
+                                # Enable wireframe-on-shaded so the
+                                # useBackground meshes render their
+                                # wireframe edges.  The final cleanup
+                                # block restores wireframeOnShaded from
+                                # original_mm_wos.
+                                cmds.modelEditor(
+                                    model_panel, edit=True,
+                                    wireframeOnShaded=True)
 
-            # --- Backface culling (all playblast paths) ---
-            # Set to Full (3) on every mesh shape so back faces are
-            # culled in wireframe, shaded, and textured views alike.
-            original_culling = {}
-            if not raw_playblast:
-                # noIntermediate: orig/intermediate shapes never draw,
-                # so toggling them only churns VP2 state.  Skip meshes
-                # already at Full -- each setAttr dirties the viewport.
-                for mesh in (cmds.ls(
-                        type="mesh", long=True,
-                        noIntermediate=True) or []):
-                    try:
-                        val = cmds.getAttr(
-                            mesh + ".backfaceCulling")
-                        if val != 3:
-                            original_culling[mesh] = val
+                                cmds.modelEditor(
+                                    model_panel, edit=True,
+                                    imagePlane=False,
+                                    polymeshes=True,
+                                    nurbsSurfaces=False,
+                                    subdivSurfaces=False,
+                                    nurbsCurves=False)
+                                cmds.ogs(reset=True)
+                                cmds.refresh(force=True)
+                                Exporter._clear_png_sequence(wf_path)
+                                cmds.playblast(
+                                    filename=wf_path,
+                                    format="image",
+                                    compression="png",
+                                    startTime=start_frame,
+                                    endTime=end_frame,
+                                    forceOverwrite=True,
+                                    sequenceTime=False,
+                                    clearCache=True,
+                                    viewer=False,
+                                    showOrnaments=False,
+                                    framePadding=4,
+                                    percent=100,
+                                    quality=100,
+                                    widthHeight=[pb_width, pb_height],
+                                )
+                                has_wireframe_pass = True
+
+                                # Restore shading and delete shader
+                                for saved in wf_orig_shading.values():
+                                    Exporter._restore_shading_assignments(
+                                        saved)
+                                for node in (wf_bg_sg, wf_bg_shader):
+                                    try:
+                                        if cmds.objExists(node):
+                                            cmds.delete(node)
+                                    except Exception:
+                                        pass
+
+                            # Restore background
+                            cmds.displayRGBColor(
+                                "background", *original_bg)
+                            cmds.displayRGBColor(
+                                "backgroundTop", *original_bg_top)
+                            cmds.displayRGBColor(
+                                "backgroundBottom", *original_bg_bottom)
+                            cmds.displayPref(
+                                displayGradient=original_gradient)
+                            original_bg = None
+                            original_bg_top = None
+                            original_bg_bottom = None
+                            original_gradient = None
+
+                            # Restore polymesh visibility for cleanup
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                imagePlane=True, polymeshes=True,
+                                nurbsSurfaces=True,
+                                subdivSurfaces=True)
+
+                            # Flag that composite renders are done;
+                            # the playblast section below will composite
+                            composite_rendered = True
+
+                        else:
+                            # --- Fallback: single-pass checker overlay ---
+                            composite_rendered = False
+
+                            chk_lambert = cmds.shadingNode(
+                                "lambert", asShader=True,
+                                name="mme_uvChecker_mtl")
+                            checker_nodes.append(chk_lambert)
+                            transp = 1.0 - (checker_opacity / 100.0)
                             cmds.setAttr(
-                                mesh + ".backfaceCulling", 3)
+                                "{}.transparency".format(chk_lambert),
+                                transp, transp, transp, type="double3")
+
+                            chk_sg = cmds.sets(
+                                renderable=True,
+                                noSurfaceShader=True,
+                                empty=True,
+                                name="mme_uvChecker_SG")
+                            checker_nodes.append(chk_sg)
+                            cmds.connectAttr(
+                                "{}.outColor".format(chk_lambert),
+                                "{}.surfaceShader".format(chk_sg),
+                                force=True)
+
+                            chk_color = checker_color or (0.75, 0.75, 0.75)
+                            chk_color2 = (
+                                chk_color[0] * 0.33,
+                                chk_color[1] * 0.33,
+                                chk_color[2] * 0.33,
+                            )
+                            chk_tex = cmds.shadingNode(
+                                "checker", asTexture=True,
+                                name="mme_uvChecker_tex")
+                            checker_nodes.append(chk_tex)
+                            cmds.setAttr(
+                                "{}.color1".format(chk_tex),
+                                chk_color[0], chk_color[1], chk_color[2],
+                                type="double3")
+                            cmds.setAttr(
+                                "{}.color2".format(chk_tex),
+                                chk_color2[0], chk_color2[1],
+                                chk_color2[2],
+                                type="double3")
+
+                            chk_place = cmds.shadingNode(
+                                "place2dTexture", asUtility=True,
+                                name="mme_uvChecker_place")
+                            checker_nodes.append(chk_place)
+                            repeat = max(1, 33 - checker_scale)
+                            cmds.setAttr(
+                                "{}.repeatU".format(chk_place), repeat)
+                            cmds.setAttr(
+                                "{}.repeatV".format(chk_place), repeat)
+
+                            for attr in (
+                                "coverage", "translateFrame",
+                                "rotateFrame",
+                                "mirrorU", "mirrorV", "stagger",
+                                "wrapU", "wrapV", "repeatUV",
+                                "offset", "rotateUV", "noiseUV",
+                                "vertexUvOne", "vertexUvTwo",
+                                "vertexUvThree", "vertexCameraOne",
+                            ):
+                                if (cmds.attributeQuery(
+                                        attr, node=chk_place,
+                                        exists=True)
+                                        and cmds.attributeQuery(
+                                            attr, node=chk_tex,
+                                            exists=True)):
+                                    cmds.connectAttr(
+                                        "{}.{}".format(
+                                            chk_place, attr),
+                                        "{}.{}".format(
+                                            chk_tex, attr),
+                                        force=True)
+                            cmds.connectAttr(
+                                "{}.outUV".format(chk_place),
+                                "{}.uvCoord".format(chk_tex),
+                                force=True)
+                            cmds.connectAttr(
+                                "{}.outUvFilterSize".format(chk_place),
+                                "{}.uvFilterSize".format(chk_tex),
+                                force=True)
+                            cmds.connectAttr(
+                                "{}.outColor".format(chk_tex),
+                                "{}.color".format(chk_lambert),
+                                force=True)
+
+                            if mm_transforms:
+                                cmds.select(mm_transforms, replace=True)
+                                cmds.hyperShade(assign=chk_lambert)
+                                cmds.select(clear=True)
+
+                            original_use_default_mtl = cmds.modelEditor(
+                                model_panel, query=True,
+                                useDefaultMaterial=True)
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                useDefaultMaterial=False)
+
+                            original_display_textures = cmds.modelEditor(
+                                model_panel, query=True,
+                                displayTextures=True)
+                            original_display_lights = cmds.modelEditor(
+                                model_panel, query=True,
+                                displayLights=True)
+                            cmds.modelEditor(
+                                model_panel, edit=True,
+                                displayTextures=True,
+                                displayLights="default")
+
+                            cmds.ogs(reset=True)
+                            cmds.currentTime(
+                                cmds.currentTime(query=True))
+                            cmds.refresh(force=True)
+
+                    except Exception as exc:
+                        self._log_error("MM/FT Checker", exc)
+                        composite_error = exc
+
+                # --- Flat lighting (all playblast paths) ---
+                # Skip if the composite path already saved/set displayLights
+                # (original_display_lights is not None), to avoid overwriting
+                # the correct saved value.
+                original_flat_lighting = None
+                if (not raw_playblast and model_panel
+                        and original_display_lights is None):
+                    try:
+                        original_flat_lighting = cmds.modelEditor(
+                            model_panel, query=True, displayLights=True)
+                        cmds.modelEditor(
+                            model_panel, edit=True, displayLights="flat")
                     except Exception:
                         pass
 
-            try:
                 # Ensure the model panel we configured is the active
                 # viewport  -- playblast renders from the focused panel.
                 if model_panel:
                     cmds.setFocus(model_panel)
 
-                # Set colour management for the playblast.
-                # Ensure the playblast output transform is Raw (sRGB).
-                # This change persists in the scene file (not undone).
-                if render_raw_srgb:
-                    self._ensure_playblast_raw_srgb()
+                # A composite pass that threw left the viewport in its
+                # pass state (no plate, black background, checker
+                # shading); rendering now would ship that movie as a
+                # success. Fail instead; the finally below restores.
+                if composite_error is not None:
+                    raise RuntimeError(
+                        "QC composite pass failed: {}".format(
+                            composite_error))
 
                 cmds.refresh(force=True)
 
@@ -7060,22 +7198,27 @@ class Exporter(object):
                     finally:
                         self._cleanup_temp_pngs(warmup_dir)
                     self._trace("Rendering...")
-                    cmds.playblast(
-                        filename=ct_tmp_file,
-                        format="image",
-                        compression="png",
-                        startTime=start_frame,
-                        endTime=end_frame,
-                        forceOverwrite=True,
-                        sequenceTime=False,
-                        clearCache=True,
-                        viewer=False,
-                        showOrnaments=False,
-                        framePadding=4,
-                        percent=100,
-                        quality=100,
-                        widthHeight=[pb_width, pb_height],
-                    )
+                    try:
+                        cmds.playblast(
+                            filename=ct_tmp_file,
+                            format="image",
+                            compression="png",
+                            startTime=start_frame,
+                            endTime=end_frame,
+                            forceOverwrite=True,
+                            sequenceTime=False,
+                            clearCache=True,
+                            viewer=False,
+                            showOrnaments=False,
+                            framePadding=4,
+                            percent=100,
+                            quality=100,
+                            widthHeight=[pb_width, pb_height],
+                        )
+                    except BaseException:
+                        # Nothing else cleans this temp folder up.
+                        self._cleanup_temp_pngs(ct_tmp)
+                        raise
                     if mp4_mode:
                         encode_ok = self._encode_mp4(
                             ct_tmp, ct_tmp_base, start_frame,
@@ -7260,13 +7403,8 @@ class Exporter(object):
                     except Exception:
                         pass
                 # Restore useBackground shader assignments
-                for mesh, sg in original_ct_shading.items():
-                    try:
-                        if cmds.objExists(mesh) and cmds.objExists(sg):
-                            cmds.sets(mesh, edit=True,
-                                      forceElement=sg)
-                    except Exception:
-                        pass
+                for saved in original_ct_shading.values():
+                    Exporter._restore_shading_assignments(saved)
                 for node in ct_bg_shader_nodes:
                     try:
                         if cmds.objExists(node):
@@ -7276,22 +7414,12 @@ class Exporter(object):
 
                 # --- Restore Matchmove overrides ---
                 # Restore shading before deleting checker nodes
-                for mesh, sg in original_shading.items():
-                    try:
-                        if cmds.objExists(mesh) and cmds.objExists(sg):
-                            cmds.sets(mesh, edit=True,
-                                      forceElement=sg)
-                    except Exception:
-                        pass
+                for saved in original_shading.values():
+                    Exporter._restore_shading_assignments(saved)
                 # Holdout geo: its own shading engines and the
                 # visibility the wireframe pass switched off.
-                for mesh, sg in holdout_shading.items():
-                    try:
-                        if cmds.objExists(mesh) and cmds.objExists(sg):
-                            cmds.sets(mesh, edit=True,
-                                      forceElement=sg)
-                    except Exception:
-                        pass
+                for saved in holdout_shading.values():
+                    Exporter._restore_shading_assignments(saved)
                 for vis_attr, val in holdout_vis.items():
                     try:
                         cmds.setAttr(vis_attr, val)
@@ -7353,9 +7481,12 @@ class Exporter(object):
                         pass
                 # Restore display appearance
                 if original_mm_display is not None and model_panel:
-                    cmds.modelEditor(
-                        model_panel, edit=True,
-                        displayAppearance=original_mm_display)
+                    try:
+                        cmds.modelEditor(
+                            model_panel, edit=True,
+                            displayAppearance=original_mm_display)
+                    except Exception:
+                        pass
                 if original_mm_wos is not None and model_panel:
                     try:
                         cmds.modelEditor(
@@ -7391,8 +7522,12 @@ class Exporter(object):
                             original_mm_motion_blur)
                     except Exception:
                         pass
-                # Restore isolate select
+                # Restore isolate select: the artist's own members, then
+                # their on/off state.
                 if model_panel:
+                    if original_isolate_members is not None:
+                        Exporter._set_isolate_members(
+                            model_panel, original_isolate_members)
                     try:
                         cmds.isolateSelect(
                             model_panel,
@@ -7458,7 +7593,10 @@ class Exporter(object):
                     except Exception:
                         pass
                 if original_cam and model_panel:
-                    cmds.lookThru(model_panel, original_cam)
+                    try:
+                        cmds.lookThru(model_panel, original_cam)
+                    except Exception:
+                        pass
                 if original_sel:
                     try:
                         cmds.select(original_sel, replace=True)
@@ -8022,6 +8160,7 @@ class Exporter(object):
         model_panel = None
         original_panel = {}
         original_cam = None
+        original_isolate = False
         original_icon_scale = None
         original_far_clip = None
         far_clip_attr = None
@@ -8208,6 +8347,13 @@ class Exporter(object):
 
             original_cam = cmds.modelPanel(
                 model_panel, query=True, camera=True)
+            # An isolation the artist left on in this panel would hide
+            # the witness camera, stick and ground; switch it off for
+            # the render (its members are kept and come back with it).
+            original_isolate = cmds.isolateSelect(
+                model_panel, query=True, state=True)
+            if original_isolate:
+                cmds.isolateSelect(model_panel, state=False)
             cmds.lookThru(model_panel, wit_cam)
             try:
                 cmds.setFocus(model_panel)
@@ -8220,6 +8366,7 @@ class Exporter(object):
             if not os.path.exists(tmp_dir):
                 os.makedirs(tmp_dir)
             cmds.refresh(force=True)
+            Exporter._clear_png_sequence(tmp_png_file)
             cmds.playblast(
                 filename=tmp_png_file,
                 format="image",
@@ -8280,6 +8427,11 @@ class Exporter(object):
                 if original_cam:
                     try:
                         cmds.lookThru(model_panel, original_cam)
+                    except Exception:
+                        pass
+                if original_isolate:
+                    try:
+                        cmds.isolateSelect(model_panel, state=True)
                     except Exception:
                         pass
             if original_icon_scale is not None:
@@ -8445,6 +8597,7 @@ class Exporter(object):
         original_panel = {}
         original_cam = None
         original_isolate = None
+        original_isolate_members = None
         qc_bg_saved = None
         saved_attrs = {}
         original_sel = cmds.ls(selection=True)
@@ -8536,7 +8689,10 @@ class Exporter(object):
             # image planes, so nothing else in the scene is in frame.
             original_isolate = cmds.isolateSelect(
                 model_panel, query=True, state=True)
+            original_isolate_members = Exporter._isolate_members(
+                model_panel)
             cmds.isolateSelect(model_panel, state=True)
+            Exporter._set_isolate_members(model_panel, [])
             cmds.isolateSelect(model_panel, addDagObject=grp)
             for g in geo:
                 try:
@@ -8564,6 +8720,7 @@ class Exporter(object):
             if not os.path.exists(tmp_dir):
                 os.makedirs(tmp_dir)
             cmds.refresh(force=True)
+            Exporter._clear_png_sequence(tmp_png_file)
             cmds.playblast(
                 filename=tmp_png_file,
                 format="image",
@@ -8603,6 +8760,8 @@ class Exporter(object):
         finally:
             if model_panel:
                 if original_isolate is not None:
+                    Exporter._set_isolate_members(
+                        model_panel, original_isolate_members)
                     try:
                         cmds.isolateSelect(
                             model_panel, state=original_isolate)
@@ -8701,6 +8860,7 @@ class Exporter(object):
         # --- Query what is currently set ---
         current_otn = None
         current_use_vt = None
+        current_enabled = None
         try:
             current_otn = cmds.colorManagementPrefs(
                 query=True, outputTransformName=True,
@@ -8713,12 +8873,22 @@ class Exporter(object):
                 outputTarget="playblast")
         except Exception:
             pass
+        try:
+            current_enabled = cmds.colorManagementPrefs(
+                query=True, outputTransformEnabled=True,
+                outputTarget="playblast")
+        except Exception:
+            pass
         sys.stderr.write(
             LOG_PREFIX + " Playblast color: current='{}', "
-            "useViewTransform={}, target='{}'\n".format(
-                current_otn, current_use_vt, chosen_name))
+            "useViewTransform={}, enabled={}, target='{}'\n".format(
+                current_otn, current_use_vt, current_enabled,
+                chosen_name))
 
-        if current_otn == chosen_name and not current_use_vt:
+        # Raw only applies while the output transform is enabled: a
+        # disabled one with the right name still playblasts untransformed.
+        if (current_otn == chosen_name and not current_use_vt
+                and current_enabled):
             return
 
         # --- Apply the setting ---
@@ -15386,6 +15556,21 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     cs + ".imagePlane", type="imagePlane") or [])
         return dict((p, cmds.getAttr(p)) for p in plugs)
 
+    @staticmethod
+    def _playblast_color_state():
+        """The scene's playblast color-management attributes, for
+        telling whether a preview changed them."""
+        state = {}
+        for attr in ("playblastOutputTransformEnabled",
+                     "playblastOutputUseViewTransform",
+                     "playblastOutputTransformName"):
+            try:
+                state[attr] = cmds.getAttr(
+                    "defaultColorMgtGlobals." + attr)
+            except Exception:
+                state[attr] = None
+        return state
+
     def _restore_camera_far_state(self, far_state, was_modified):
         """Put back values recorded by _camera_far_state, unlocking and
         re-locking any plug the scene ships locked (the auto-fit does
@@ -15585,6 +15770,10 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         # scene as it found it.
         far_state = self._camera_far_state(camera)
         was_modified = cmds.file(query=True, modified=True)
+        # The playblast color settings are scene attributes and the
+        # preview may switch them to Raw (and leave them): if it does,
+        # the scene really changed and must stay dirty.
+        cm_state = self._playblast_color_state()
         try:
             # Match the export handlers: push the image plane behind the
             # farthest geo (and bump the camera far clip) so the preview
@@ -15606,7 +15795,9 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                 "Render failed:\n{}".format(e))
             return
         finally:
-            self._restore_camera_far_state(far_state, was_modified)
+            self._restore_camera_far_state(
+                far_state,
+                was_modified or self._playblast_color_state() != cm_state)
             for btn in self._preview_buttons:
                 btn.setText("Render Preview")
                 btn.setEnabled(True)
