@@ -2590,6 +2590,15 @@ class Exporter(object):
         grp = cmds.group(em=True, name=name)
         return grp
 
+    # Camera-shape attributes an artist may animate; any that are driven
+    # on the original are baked onto the FBX copy (see _world_baked_camera).
+    _FBX_CAMERA_LENS_ATTRS = (
+        "focalLength", "horizontalFilmAperture", "verticalFilmAperture",
+        "horizontalFilmOffset", "verticalFilmOffset", "lensSqueezeRatio",
+        "fStop", "focusDistance", "nearClipPlane", "farClipPlane",
+        "cameraScale", "overscan", "postScale", "preScale",
+    )
+
     def _world_baked_camera(self, camera, start_frame, end_frame):
         """Return a standalone, world-space-baked copy of *camera* for the
         FBX export, plus the throwaway nodes to delete afterward.
@@ -2613,44 +2622,85 @@ class Exporter(object):
             return camera, []
 
         short = camera.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
-        dup = cmds.duplicate(
-            camera, returnRootsOnly=True, name=short + "_ue")[0]
-        if cmds.listRelatives(dup, parent=True, fullPath=True):
-            dup = cmds.parent(dup, world=True)[0]
+        dup = cmds.duplicate(camera, returnRootsOnly=True)[0]
+        # Track the copy by UUID: once it carries the original's short
+        # name, that name alone is ambiguous.
+        dup_uuid = cmds.ls(dup, uuid=True)[0]
 
-        # The constraint owns placement, so clear the copy's transform
-        # channels (unlock + drop any copied animation) and reset scale so
-        # nothing fights it.
-        for a in ("translate", "rotate", "scale"):
+        def dup_path():
+            return cmds.ls(dup_uuid, long=True)[0]
+
+        try:
+            if cmds.listRelatives(dup, parent=True, fullPath=True):
+                cmds.parent(dup, world=True)
+            # Same short name as the original (e.g. cam_main) so the FBX
+            # camera matches the other formats. Maya allows it because
+            # the copy sits at the world root and the original does not.
+            cmds.rename(dup_path(), short)
+            dup = dup_path()
+
+            # The constraint owns placement, so clear the copy's
+            # transform channels (unlock + drop any copied animation) and
+            # reset scale so nothing fights it.
+            for a in ("translate", "rotate", "scale"):
+                for ax in "XYZ":
+                    attr = "{}.{}{}".format(dup, a, ax)
+                    Exporter._unlock_for_bake(attr)
+                    try:
+                        cmds.cutKey(attr, clear=True)
+                    except Exception:
+                        pass
             for ax in "XYZ":
-                attr = "{}.{}{}".format(dup, a, ax)
-                Exporter._unlock_for_bake(attr)
                 try:
-                    cmds.cutKey(attr, clear=True)
+                    cmds.setAttr("{}.scale{}".format(dup, ax), 1.0)
                 except Exception:
                     pass
-        for ax in "XYZ":
+
+            # cmds.duplicate copies the shape's static values but not its
+            # input connections, so an animated lens (zoom, focus pull,
+            # film offset) would export frozen. Drive the copy's lens
+            # attributes from the original and bake them with the
+            # transform.
+            bake_plugs = ["{}.{}".format(dup, a) for a in
+                          ("tx", "ty", "tz", "rx", "ry", "rz")]
+            src_shapes = cmds.listRelatives(
+                camera, shapes=True, type="camera", fullPath=True) or []
+            dup_shapes = cmds.listRelatives(
+                dup, shapes=True, type="camera", fullPath=True) or []
+            if src_shapes and dup_shapes:
+                for attr in Exporter._FBX_CAMERA_LENS_ATTRS:
+                    src_plug = "{}.{}".format(src_shapes[0], attr)
+                    if not cmds.listConnections(
+                            src_plug, source=True, destination=False):
+                        continue
+                    dst_plug = "{}.{}".format(dup_shapes[0], attr)
+                    Exporter._unlock_for_bake(dst_plug)
+                    cmds.connectAttr(src_plug, dst_plug, force=True)
+                    bake_plugs.append(dst_plug)
+
+            con = cmds.parentConstraint(camera, dup, maintainOffset=False)
+            # Suspend viewport redraws: simulation=True steps every frame
+            # and would otherwise redraw the whole viewport per frame.
+            cmds.refresh(suspend=True)
             try:
-                cmds.setAttr("{}.scale{}".format(dup, ax), 1.0)
+                cmds.bakeResults(
+                    bake_plugs, t=(int(start_frame), int(end_frame)),
+                    simulation=True, preserveOutsideKeys=False,
+                    minimizeRotation=True)
+            finally:
+                cmds.refresh(suspend=False)
+            try:
+                cmds.delete(con)
             except Exception:
                 pass
-
-        con = cmds.parentConstraint(camera, dup, maintainOffset=False)
-        # Suspend viewport redraws: simulation=True steps every frame
-        # and would otherwise redraw the whole viewport per frame.
-        cmds.refresh(suspend=True)
-        try:
-            cmds.bakeResults(
-                dup, t=(int(start_frame), int(end_frame)),
-                at=["tx", "ty", "tz", "rx", "ry", "rz"],
-                simulation=True, preserveOutsideKeys=False,
-                minimizeRotation=True)
-        finally:
-            cmds.refresh(suspend=False)
-        try:
-            cmds.delete(con)
         except Exception:
-            pass
+            # Do not leave a half-built copy (and its constraint) behind.
+            for node in cmds.ls(dup_uuid, long=True):
+                try:
+                    cmds.delete(node)
+                except Exception:
+                    pass
+            raise
         sys.stderr.write(
             LOG_PREFIX + " FBX: exporting world-baked camera copy '{}' "
             "in place of parented '{}'.\n".format(dup, camera))
