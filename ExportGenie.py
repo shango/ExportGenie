@@ -514,15 +514,22 @@ class FolderManager(object):
         )
         paths = {"jsx": os.path.join(ae_dir, jsx_name), "obj": {}}
         for geo_name in geo_names:
-            # Strip DAG path; preserve namespace (with ':' → '_') so that
-            # geos with the same short name in different namespaces don't
-            # collide on the same OBJ filename.
-            short_geo = geo_name.rsplit("|", 1)[-1].replace(":", "_")
             obj_name = "{base}_{geo}_{ver}.obj".format(
-                base=scene_base_name, ver=version_str, geo=short_geo
+                base=scene_base_name, ver=version_str,
+                geo=FolderManager.ae_geo_token(geo_name)
             )
             paths["obj"][geo_name] = os.path.join(ae_dir, obj_name)
         return paths
+
+    @staticmethod
+    def ae_geo_token(geo_name):
+        """The part of an AE OBJ file name that comes from the node.
+
+        Strips the DAG path but keeps the namespace (':' -> '_') so geos
+        with the same short name in different namespaces don't collide
+        on the same OBJ file name.
+        """
+        return geo_name.rsplit("|", 1)[-1].replace(":", "_")
 
     @staticmethod
     def ensure_ae_directories(ae_paths):
@@ -11122,7 +11129,8 @@ class Exporter(object):
                     # Nulls groups: each locator becomes a position-only null
                     if "nulls" in child_lower:
                         locator_transforms = cmds.listRelatives(
-                            child, children=True, type="transform"
+                            child, children=True, type="transform",
+                            fullPath=True
                         ) or []
                         for loc_tfm in locator_transforms:
                             shapes = (
@@ -12675,15 +12683,35 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
     # ------------------------------------------------------------------
 
     def _register_scene_jobs(self):
-        """Register Maya scriptJobs for scene events."""
+        """Register Maya scriptJobs for scene events.
+
+        Parented to the workspace control, so Maya kills them when the
+        control is deleted (closed, or torn down by a relaunch). A
+        docked widget gets no closeEvent, so unparented jobs leaked a
+        set per launch, each calling into a deleted widget.
+        """
+        parent = {}
+        if cmds.workspaceControl(WORKSPACE_CONTROL_NAME, exists=True):
+            parent["parent"] = WORKSPACE_CONTROL_NAME
         for event in ("SceneOpened", "SceneSaved", "NewSceneOpened"):
             job_id = cmds.scriptJob(
-                event=[event, self._refresh_scene_info],
-            )
+                event=[event, self._refresh_scene_info], **parent)
             self._scene_jobs.append(job_id)
 
     def closeEvent(self, event):
-        """Clean up temp files and scriptJobs on close."""
+        """Clean up on close when floating as a plain window."""
+        self._cleanup_on_close()
+        super(ExportGenieWidget, self).closeEvent(event)
+
+    def dockCloseEventTriggered(self):
+        """Clean up when the workspace control is closed (the docked
+        case, where closeEvent never runs)."""
+        self._cleanup_on_close()
+        super(ExportGenieWidget, self).dockCloseEventTriggered()
+
+    def _cleanup_on_close(self):
+        """Remove preview temp folders and kill this widget's
+        scriptJobs."""
         for d in (self._last_preview_tmp,
                   self._last_preview_comp_tmp):
             if d and os.path.isdir(d):
@@ -12698,7 +12726,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             except Exception:
                 pass
         self._scene_jobs = []
-        super(ExportGenieWidget, self).closeEvent(event)
 
     # ------------------------------------------------------------------
     # UI Builders
@@ -13649,8 +13676,20 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         folder = self._presets_dir()
         if not folder or not os.path.isdir(folder):
             return []
-        return [f[:-5] for f in sorted(os.listdir(folder))
+        return [os.path.splitext(f)[0] for f in sorted(os.listdir(folder))
                 if f.lower().endswith(".json")]
+
+    def _preset_path(self, name):
+        """The existing preset file for *name* (its extension in any
+        case, as _list_presets lists it), or None."""
+        folder = self._presets_dir()
+        if not folder or not os.path.isdir(folder):
+            return None
+        for f in os.listdir(folder):
+            if (f.lower().endswith(".json")
+                    and os.path.splitext(f)[0] == name):
+                return os.path.join(folder, f)
+        return None
 
     def _refresh_preset_combo(self, select=None):
         """Repopulate the preset combo from disk, optionally selecting
@@ -13688,12 +13727,16 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             value = data[attr]
             try:
                 if kind == "check":
-                    widget.setChecked(bool(value))
+                    # Only a real JSON true/false: bool("false") is True.
+                    if isinstance(value, bool):
+                        widget.setChecked(value)
                 elif kind == "spin":
                     widget.setValue(int(value))
                 elif kind == "color":
-                    widget._color = tuple(float(c) for c in value)
-                    self._update_color_button(widget)
+                    rgb = tuple(float(c) for c in value)
+                    if len(rgb) == 3 and all(0.0 <= c <= 1.0 for c in rgb):
+                        widget._color = rgb
+                        self._update_color_button(widget)
             except (TypeError, ValueError):
                 continue
 
@@ -13743,9 +13786,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             self._confirm_dialog(
                 "Load Preset", "No preset selected to load.")
             return
-        folder = self._presets_dir()
-        path = os.path.join(folder, name + ".json") if folder else None
-        if not path or not os.path.isfile(path):
+        path = self._preset_path(name)
+        if not path:
             self._confirm_dialog(
                 "Load Preset", "Preset '{}' was not found.".format(name))
             self._refresh_preset_combo()
@@ -13779,16 +13821,19 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                 "Delete preset '{}'? This cannot be undone.".format(name),
                 buttons=["Delete", "Cancel"]) != "Delete":
             return
-        folder = self._presets_dir()
-        path = os.path.join(folder, name + ".json") if folder else None
-        if path and os.path.isfile(path):
-            try:
-                os.remove(path)
-            except OSError as exc:
-                self._confirm_dialog(
-                    "Delete Preset",
-                    "Could not delete preset:\n{}".format(exc))
-                return
+        path = self._preset_path(name)
+        if not path:
+            self._confirm_dialog(
+                "Delete Preset", "Preset '{}' was not found.".format(name))
+            self._refresh_preset_combo()
+            return
+        try:
+            os.remove(path)
+        except OSError as exc:
+            self._confirm_dialog(
+                "Delete Preset",
+                "Could not delete preset:\n{}".format(exc))
+            return
         self._refresh_preset_combo()
         self._log("Deleted Playblast preset '{}'.".format(name))
 
@@ -14262,12 +14307,15 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             btn_objs[label] = b
             if i == 0:
                 msg.setDefaultButton(b)
+        # Escape, the window's X, or no recorded click mean the last
+        # (cancel) button, never the first: it is the one that acts.
+        msg.setEscapeButton(btn_objs[buttons[-1]])
         msg.exec_()
         clicked = msg.clickedButton()
         for label, b in btn_objs.items():
             if b == clicked:
                 return label
-        return buttons[0]
+        return buttons[-1]
 
     def _require_username(self):
         """Gate a playblast on a saved username being present.
@@ -14413,26 +14461,38 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
     def _set_frame_range_from_camera(self, cam_xform):
         """Set start/end frames from the camera's animation curve extents."""
         keys = []
-        nodes_to_check = [cam_xform]
+        # (node, is_ancestor). Full paths: a short parent name that is
+        # not unique would fail or pick up some other node's keys.
+        nodes_to_check = [(cam_xform, False)]
         shapes = cmds.listRelatives(
-            cam_xform, shapes=True, type="camera") or []
-        nodes_to_check.extend(shapes)
+            cam_xform, shapes=True, type="camera", fullPath=True) or []
+        nodes_to_check.extend((shp, False) for shp in shapes)
         node = cam_xform
         while True:
             parents = cmds.listRelatives(
-                node, parent=True, fullPath=False)
+                node, parent=True, fullPath=True)
             if not parents:
                 break
             node = parents[0]
-            nodes_to_check.append(node)
+            nodes_to_check.append((node, True))
 
-        for n in nodes_to_check:
+        for n, is_ancestor in nodes_to_check:
             # Only the extremes matter; findKeyframe returns two
             # scalars instead of marshalling every key time of a
             # baked track (a key per frame on ~10 curves).
-            anim_curves = cmds.listConnections(
+            # Time curves only: a driven key's input is not a frame.
+            anim_curves = cmds.ls(cmds.listConnections(
                 n, source=True, destination=False,
-                type="animCurve") or []
+                type="animCurve") or [], type=(
+                    "animCurveTL", "animCurveTA",
+                    "animCurveTU", "animCurveTT")) or []
+            if is_ancestor:
+                # A lone key on a parent group holds a pose; it is not
+                # part of the shot's range.
+                anim_curves = [
+                    ac for ac in anim_curves
+                    if (cmds.keyframe(
+                        ac, query=True, keyframeCount=True) or 0) > 1]
             if not anim_curves:
                 continue
             try:
@@ -14524,6 +14584,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             self.export_root_field.setPlaceholderText(folder_name)
         else:
             self.scene_info_label.setText("Scene: (unsaved scene)")
+            self.export_name_field.setText("")
             self.export_root_field.setPlaceholderText("")
 
     def _log(self, message):
@@ -15187,6 +15248,13 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         if do_usd and not (has_cameras or has_geo):
             errors.append(
                 "USD export enabled but no Camera or Geo Node assigned.")
+        for enabled, label in ((do_mov, "Playblast"),
+                               (do_array, "Array Cam"),
+                               (do_nk, "Nuke script")):
+            if enabled and not has_cameras:
+                errors.append(
+                    "{} export enabled but no Camera assigned.".format(
+                        label))
 
         assigned = []
         for i, c in enumerate(cameras):
@@ -15200,36 +15268,31 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             assigned.append(("Object Track{}".format(suffix), o))
         self._check_name_collisions(errors, assigned)
 
-        if do_jsx and geo_roots:
-            all_jsx_children = []
-            for g in geo_roots:
-                if not g or not cmds.objExists(g):
+        if do_jsx:
+            # The same list and file naming the export uses, so the
+            # check catches exactly the OBJs that would overwrite each
+            # other (Windows file names ignore case). Tracker groups
+            # and locators become AE nulls and write no OBJ.
+            by_file = {}
+            for c in self._jsx_geo_children(
+                    Exporter._filter_hidden_layers(
+                        [n for n in geo_roots + obj_tracks
+                         if cmds.objExists(n)]),
+                    [c for c in cameras if cmds.objExists(c)]):
+                short = c.rsplit("|", 1)[-1].lower()
+                if "chisels" in short or "nulls" in short:
                     continue
-                children = cmds.listRelatives(
-                    g, children=True, type="transform") or []
-                if not children:
-                    gr_long = cmds.ls(g, long=True)
-                    children = gr_long if gr_long else [g]
-                for cam in cameras:
-                    children = [
-                        c for c in children
-                        if not Exporter._is_descendant_of(cam, c)]
-                children = [
-                    c for c in children
-                    if "chisels" not in c.lower()
-                    and "nulls" not in c.lower()]
-                all_jsx_children.extend(children)
-            name_count = {}
-            for c in all_jsx_children:
-                short = c.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
-                name_count.setdefault(short, []).append(c)
-            for short, nodes in name_count.items():
+                if cmds.listRelatives(c, shapes=True, type="locator"):
+                    continue
+                by_file.setdefault(
+                    FolderManager.ae_geo_token(c).lower(), []).append(c)
+            for nodes in by_file.values():
                 if len(nodes) > 1:
                     errors.append(
-                        "Name collision: Multiple geo children share "
-                        "the name '{}'. OBJ files would overwrite "
-                        "each other. Please rename them to be "
-                        "unique.".format(short))
+                        "Name collision: {} would all write the same "
+                        "After Effects OBJ file. Please rename them to "
+                        "be unique.".format(", ".join(
+                            "'{}'".format(n) for n in nodes)))
 
         has_stmap = bool(
             (self.ct_stmap_undistort_field
@@ -15315,6 +15378,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         if camera and not cmds.objExists(camera):
             errors.append(
                 "Camera '{}' no longer exists in the scene.".format(camera))
+        if do_mov and not camera:
+            errors.append("Playblast export enabled but no Camera assigned.")
 
         assigned = []
         if camera:
@@ -15382,6 +15447,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         if do_ma and not any(face_meshes + [camera]):
             errors.append(
                 "MA export enabled but no roles assigned (nothing to export).")
+        if do_mov and not camera:
+            errors.append("Playblast export enabled but no Camera assigned.")
         if do_abc:
             if not any(face_meshes + static_geo_list + [camera]):
                 errors.append(
@@ -15420,6 +15487,26 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         return errors, warnings
 
     @staticmethod
+    def _jsx_geo_children(roots, cameras):
+        """The nodes the JSX export turns into AE layers: each root's
+        child transforms (the root itself when it has none), minus any
+        that hold an exported camera. Shared by the export and its
+        validation so both work from the same list."""
+        children = []
+        for gr in roots:
+            if not cmds.objExists(gr):
+                continue
+            kids = cmds.listRelatives(
+                gr, children=True, type="transform",
+                fullPath=True) or []
+            children.extend(kids or cmds.ls(gr, long=True) or [gr])
+        for cam in cameras:
+            children = [
+                c for c in children
+                if not Exporter._is_descendant_of(cam, c)]
+        return children
+
+    @staticmethod
     def _check_name_collisions(errors, assigned_nodes):
         seen = {}
         for role, node in assigned_nodes:
@@ -15430,14 +15517,18 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             else:
                 seen[node] = role
 
-        cameras = [n for r, n in assigned_nodes if "camera" in r.lower()]
-        for cam in cameras:
-            if cam != "cam_main" and cmds.objExists("cam_main"):
+        # Only the first camera is renamed to cam_main (extras keep
+        # their names), and one already called cam_main is left alone:
+        # compare its short name, as the export's rename does.
+        first_cam = next(
+            (n for r, n in assigned_nodes if r == "Camera"), None)
+        if first_cam:
+            short = first_cam.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+            if short != "cam_main" and cmds.objExists("cam_main"):
                 errors.append(
                     "Name collision: A node named 'cam_main' already "
                     "exists. The camera will be renamed to 'cam_main' "
                     "during export, which would conflict.")
-                break
 
     @staticmethod
     def _check_obj_name_collisions(errors, geo_root, camera):
@@ -16106,25 +16197,10 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                 self._note_stale_eg_skydome()
 
             if do_jsx:
-                geo_children = []
-                for gr in geo_roots + obj_tracks:
-                    children = cmds.listRelatives(
-                        gr, children=True, type="transform",
-                        fullPath=True) or []
-                    if children:
-                        geo_children.extend(children)
-                    else:
-                        gr_long = cmds.ls(gr, long=True)
-                        geo_children.extend(
-                            gr_long if gr_long else [gr])
-                for cam in cameras:
-                    geo_children = [
-                        c for c in geo_children
-                        if not Exporter._is_descendant_of(cam, c)]
-                geo_children = [
-                    c for c in geo_children
-                    if "chisels" not in c.lower()
-                    and "nulls" not in c.lower()]
+                # Tracker groups stay in: export_jsx turns a "nulls"
+                # group's locators into AE nulls and skips "chisels".
+                geo_children = self._jsx_geo_children(
+                    geo_roots + obj_tracks, cameras)
 
                 ae_paths = FolderManager.build_ae_export_paths(
                     export_root, scene_base, version_str, geo_children,
@@ -16524,7 +16600,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                           "mp4_tmp_dir", "mp4_tmp_file",
                           "composite_tmp", "composite_plate",
                           "composite_color", "composite_matte",
-                          "composite_crown", "mp4_array_tmp_file")})
+                          "composite_crown", "mp4_array_tmp_file",
+                          "mp4_witness_tmp_file")})
 
 
         dir_path = os.path.dirname(
@@ -16998,7 +17075,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                           "mp4_tmp_dir", "mp4_tmp_file",
                           "composite_tmp", "composite_plate",
                           "composite_color", "composite_matte",
-                          "composite_crown", "mp4_array_tmp_file")})
+                          "composite_crown", "mp4_array_tmp_file",
+                          "mp4_witness_tmp_file")})
 
 
         dir_path = os.path.dirname(
