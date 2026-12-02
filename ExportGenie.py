@@ -271,7 +271,8 @@ class _ExportInputBlocker(QObject):
     would be thrown away by the snapshot restore. So every mouse, key
     and wheel event aimed at a widget is swallowed, except those for
     the Cancel button and for a modal dialog the export itself opened
-    (the sky dome question, for one).
+    (the sky dome question, for one). Closing a top-level window (Maya
+    itself) is refused too.
 
     Events addressed to the top-level QWindow are let through: Qt
     re-sends them to the target widget, where they are filtered.
@@ -290,6 +291,15 @@ class _ExportInputBlocker(QObject):
         self._cancel_button = cancel_button
 
     def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Close
+                and isinstance(obj, QWidget)
+                and obj.windowType() == Qt.Window
+                and QApplication.activeModalWidget() is None):
+            # Closing Maya mid-export would offer to save the
+            # half-exported scene over the artist's file before the
+            # snapshot restore runs. Refuse; Cancel first.
+            event.ignore()
+            return True
         if (event.type() not in self._BLOCKED
                 or not isinstance(obj, QWidget)
                 or QApplication.activeModalWidget() is not None):
@@ -14670,25 +14680,27 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         either way (unsaved nodes, reference edits, current time,
         playback range, render settings).
 
+        The snapshot is written beside the scene, not in the temp
+        folder: Maya resolves a relative reference path against the
+        folder the file is opened from, so a snapshot reopened from
+        %TEMP% came back with those references missing (measured in
+        Maya 2026). The temp folder is only the fallback for a scene
+        folder that cannot be written to; the restore then checks
+        every reference came back.
+
         Returns False if no snapshot could be written. The export must
         then not start, since nothing could put the scene back.
         """
-        import tempfile
         scene_path = cmds.file(query=True, sceneName=True)
         if not scene_path:
             self._log("Scene must be saved before exporting.")
             return False
-        tmp_dir = tempfile.mkdtemp(prefix="ExportGenie_snapshot_")
-        tmp_scene = os.path.join(tmp_dir, os.path.basename(scene_path))
         modified = cmds.file(query=True, modified=True)
+        loaded_refs = self._loaded_reference_nodes()
         try:
-            cmds.file(
-                tmp_scene, exportAll=True, preserveReferences=True,
-                force=True,
-                type=("mayaAscii" if tmp_scene.lower().endswith(".ma")
-                      else "mayaBinary"))
+            tmp_scene, tmp_dir = self._export_scene_copy(
+                scene_path, "snapshot")
         except Exception as exc:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
             self._log("Could not save a scene snapshot, so the export "
                       "did not start. See Script Editor.")
             sys.stderr.write(
@@ -14706,9 +14718,98 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             "dir": tmp_dir,
             "modified": modified,
             "selection": cmds.ls(selection=True, long=True) or [],
+            "loaded_refs": loaded_refs,
         }
         self._log("Scene snapshot saved.")
         return True
+
+    @staticmethod
+    def _export_scene_copy(scene_path, tag):
+        """exportAll the live scene to a copy and return (path, tmp_dir).
+
+        The copy goes beside the scene as <stem>__ExportGenie_<tag><ext>:
+        Maya resolves a relative reference path against the folder a
+        file is opened from, so a copy reopened from %TEMP% loses those
+        references (measured, Maya 2026). Only if the scene folder
+        cannot be written does it fall back to a new temp folder, which
+        is returned as tmp_dir (None otherwise) for cleanup.
+
+        exportAll rather than rename + save keeps the scene name and
+        fires export callbacks instead of studio save hooks.
+        """
+        import tempfile
+        stem, ext = os.path.splitext(os.path.basename(scene_path))
+        file_type = "mayaAscii" if ext.lower() == ".ma" else "mayaBinary"
+        path = os.path.join(
+            os.path.dirname(scene_path),
+            "{}__ExportGenie_{}{}".format(stem, tag, ext))
+        try:
+            cmds.file(path, exportAll=True, preserveReferences=True,
+                      force=True, type=file_type)
+            return path, None
+        except Exception as exc:
+            sys.stderr.write(
+                LOG_PREFIX + " Writing {} beside the scene failed ({}); "
+                "using the temp folder.\n".format(tag, exc))
+        tmp_dir = tempfile.mkdtemp(prefix="ExportGenie_{}_".format(tag))
+        path = os.path.join(tmp_dir, os.path.basename(scene_path))
+        try:
+            cmds.file(path, exportAll=True, preserveReferences=True,
+                      force=True, type=file_type)
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        return path, tmp_dir
+
+    def _reopen_scene_copy(self, path, scene_path):
+        """Open a copy written by _export_scene_copy and rename the scene
+        back to *scene_path*.
+
+        Maya raises on read errors (a missing reference, say) even when
+        the file did open, so success is judged by what is loaded.
+        Raises RuntimeError if the copy did not open.
+        """
+        error = None
+        try:
+            cmds.file(path, open=True, force=True)
+        except Exception as exc:
+            error = exc
+        opened = cmds.file(query=True, sceneName=True) or ""
+        if (os.path.normcase(os.path.normpath(opened))
+                != os.path.normcase(os.path.normpath(path))):
+            raise RuntimeError(
+                "Could not reopen {}: {}".format(path, error))
+        if error is not None:
+            self._log("Scene reopened with read errors. See Script "
+                      "Editor.")
+            sys.stderr.write(
+                LOG_PREFIX + " Reopen read errors: {}\n".format(error))
+        cmds.file(rename=scene_path)
+
+    @staticmethod
+    def _loaded_reference_nodes():
+        """Names of the scene's loaded reference nodes."""
+        loaded = set()
+        for rn in cmds.ls(type="reference") or []:
+            if rn.endswith("sharedReferenceNode"):
+                continue
+            try:
+                if cmds.referenceQuery(rn, isLoaded=True):
+                    loaded.add(rn)
+            except Exception:
+                pass
+        return loaded
+
+    @staticmethod
+    def _discard_snapshot(snap):
+        """Delete a snapshot written by _take_scene_snapshot."""
+        if snap.get("dir"):
+            shutil.rmtree(snap["dir"], ignore_errors=True)
+        else:
+            try:
+                os.remove(snap["tmp"])
+            except OSError:
+                pass
 
     def _restore_scene_snapshot(self):
         """Reopen the snapshot from _take_scene_snapshot under the
@@ -14740,6 +14841,17 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
 
         if _norm(cmds.file(query=True, sceneName=True)) != _norm(
                 snap["tmp"]):
+            # Whatever is open now is not the artist's scene (most
+            # likely the export-modified one, still under their file
+            # name). Rename it so Ctrl+S cannot overwrite their file.
+            import tempfile
+            stem, ext = os.path.splitext(os.path.basename(snap["scene"]))
+            try:
+                cmds.file(rename=os.path.join(
+                    tempfile.gettempdir(),
+                    "{}__EXPORT_MODIFIED_do_not_save{}".format(stem, ext)))
+            except Exception:
+                pass
             self._log("Scene restore failed! The pre-export scene is "
                       "saved at: " + snap["tmp"])
             sys.stderr.write(
@@ -14749,8 +14861,10 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                 "Scene Restore Failed",
                 "Export Genie {}\n\nThe scene could not be put back "
                 "after the export. Your pre-export scene, including "
-                "unsaved changes, is saved at:\n\n{}".format(
-                    TOOL_VERSION, snap["tmp"]))
+                "unsaved changes, is saved at:\n\n{}\n\nThe scene "
+                "open now was modified by the export and has been "
+                "renamed so saving it cannot overwrite your file."
+                .format(TOOL_VERSION, snap["tmp"]))
             return
         cmds.file(rename=snap["scene"])
         cmds.file(modified=snap["modified"])
@@ -14759,15 +14873,29 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             cmds.select(sel, replace=True)
         else:
             cmds.select(clear=True)
-        if open_error is None:
-            shutil.rmtree(snap["dir"], ignore_errors=True)
+        # A reference that was loaded before the export but is not now
+        # did not resolve on reopen; keep the snapshot so nothing is lost.
+        missing = sorted(
+            set(snap.get("loaded_refs") or ())
+            - self._loaded_reference_nodes())
+        if open_error is None and not missing:
+            self._discard_snapshot(snap)
             self._log("Scene restored.")
         else:
             sys.stderr.write(
                 LOG_PREFIX + " Scene restored with read errors: "
-                "{}\n".format(open_error))
+                "{} Missing references: {}\n".format(
+                    open_error, ", ".join(missing) or "none"))
             self._log("Scene restored, with read errors. See Script "
                       "Editor. Snapshot kept at: " + snap["tmp"])
+            if missing:
+                self._confirm_dialog(
+                    "References Missing After Export",
+                    "Export Genie {}\n\nThese references did not load "
+                    "when the scene was put back:\n\n{}\n\nDo not "
+                    "save over your scene before checking. The "
+                    "pre-export scene is kept at:\n\n{}".format(
+                        TOOL_VERSION, "\n".join(missing), snap["tmp"]))
 
     # ------------------------------------------------------------------
     # Validation
@@ -16353,9 +16481,11 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             # Delete history and freeze transforms on static/proxy
             # geo for MA/ABC/USD so the exported files have clean,
             # history-free shapes on identity root transforms.
-            # Wrapped in its own undo chunk so the source scene is
-            # untouched after this block finishes.  FBX runs later
-            # under a separate tmp-file snapshot and freezes there.
+            # Wrapped in its own undo chunk so the playblast and FBX
+            # that follow see the scene unfrozen; FBX freezes again in
+            # its own prep. If undo is off this is harmless (freezing
+            # keeps world positions) and the snapshot restore at the end
+            # puts the artist's scene back either way.
             freeze_chunk_open = False
             try:
                 if proxy_geos and (do_ma or do_abc or do_usd):
@@ -16693,7 +16823,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
 
         tmp_scene = None
         tmp_scene_baked = None
-        tmp_dir = None
+        ft_temp = []  # temp scene files / folders to delete at the end
         scene_path = None
         try:
             if camera:
@@ -16718,18 +16848,9 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             scene_path = cmds.file(
                 query=True, sceneName=True)
             if scene_path and (do_ma or do_usd or do_fbx):
-                import tempfile
-                tmp_dir = tempfile.mkdtemp(
-                    prefix="ExportGenie_ft_")
-                scene_basename = os.path.basename(scene_path)
-                scene_type = ("mayaAscii"
-                              if scene_basename.endswith(".ma")
-                              else "mayaBinary")
-                tmp_scene = os.path.join(
-                    tmp_dir, scene_basename)
-                cmds.file(rename=tmp_scene)
-                cmds.file(save=True, type=scene_type)
-                cmds.file(rename=scene_path)
+                tmp_scene, d = self._export_scene_copy(
+                    scene_path, "ft")
+                ft_temp.append(d or tmp_scene)
             elif do_ma or do_usd or do_fbx:
                 self._log(
                     "Scene must be saved before "
@@ -16811,11 +16932,9 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             # without needing to re-bake each time.
             if tmp_scene and (do_ma or do_usd or do_fbx):
                 if cam_bake_ran:
-                    tmp_scene_baked = os.path.join(
-                        tmp_dir, "baked_" + scene_basename)
-                    cmds.file(rename=tmp_scene_baked)
-                    cmds.file(save=True, type=scene_type)
-                    cmds.file(rename=scene_path)
+                    tmp_scene_baked, d = self._export_scene_copy(
+                        scene_path, "ft_baked")
+                    ft_temp.append(d or tmp_scene_baked)
                 else:
                     # No camera bake ran, so the scene is unchanged
                     # since the first snapshot -- reuse it instead of
@@ -16985,9 +17104,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                 try:
                     # Reopen from post-camera-bake snapshot  --
                     # playblast geo baking was destructive.
-                    cmds.file(
-                        tmp_scene_baked, open=True, force=True)
-                    cmds.file(rename=scene_path)
+                    self._reopen_scene_copy(tmp_scene_baked, scene_path)
 
                     if do_ma:
                         self._log("Exporting MA...")
@@ -17089,16 +17206,12 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
 
                         # Reopen scene before USD/FBX (MA
                         # prep was destructive)
+                        # (a failed reopen raises: the formats left
+                        # are marked failed below, never exported from
+                        # the artist's file on disk)
                         if do_usd or do_fbx:
-                            try:
-                                cmds.file(
-                                    tmp_scene_baked, open=True,
-                                    force=True)
-                                cmds.file(rename=scene_path)
-                            except Exception:
-                                cmds.file(
-                                    scene_path, open=True,
-                                    force=True)
+                            self._reopen_scene_copy(
+                                tmp_scene_baked, scene_path)
 
                     if do_usd:
                         self._log("Exporting USD...")
@@ -17154,15 +17267,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                         # Reopen scene before FBX (USD prep
                         # was destructive)
                         if do_fbx:
-                            try:
-                                cmds.file(
-                                    tmp_scene_baked, open=True,
-                                    force=True)
-                                cmds.file(rename=scene_path)
-                            except Exception:
-                                cmds.file(
-                                    scene_path, open=True,
-                                    force=True)
+                            self._reopen_scene_copy(
+                                tmp_scene_baked, scene_path)
 
                     if do_fbx:
                         self._log("Exporting FBX...")
@@ -17216,14 +17322,27 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                         self._advance_progress()
 
                 except Exception as exc:
+                    self._log("Export error. See Script Editor.")
                     sys.stderr.write(
                         LOG_PREFIX + " Export error: "
                         "{}\n".format(exc))
+                    # Anything that did not get to run failed; without
+                    # this the run reported success with files missing.
+                    for key, wanted in (("ma", do_ma), ("usd", do_usd),
+                                        ("fbx", do_fbx)):
+                        if wanted and key not in results:
+                            results[key] = False
 
         finally:
             self._restore_scene_snapshot()
-            if tmp_dir:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+            for tmp in ft_temp:
+                if os.path.isdir(tmp):
+                    shutil.rmtree(tmp, ignore_errors=True)
+                else:
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
 
         self._finish_export(results, paths, original_sel)
 
