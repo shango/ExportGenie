@@ -3252,20 +3252,54 @@ class Exporter(object):
             skipConversionNodes=True) or []
         result = True
         for sp in srcs:
-            ntype = cmds.nodeType(sp.split(".")[0])
-            if (ntype.startswith("animCurve")
-                    or ntype in ("expression", "time", "motionPath",
-                                 "pairBlend", "clip", "clipLibrary",
-                                 "character")):
-                result = False
-                break
-            if not self._plug_is_effectively_static(
+            if not self._source_plug_is_static(
                     sp, _seen, _depth + 1, _cache):
                 result = False
                 break
         if _cache is not None:
             _cache[plug] = result
         return result
+
+    def _source_plug_is_static(self, sp, _seen, _depth, _cache):
+        """Helper for _plug_is_effectively_static: True if source plug
+        *sp* (the driving end of a connection) cannot vary over time.
+
+        A writable source (a rig control's keyable attribute) holds its
+        own value, so only its incoming connection matters. A computed
+        output (multiplyDivide.outputX, blendWeighted.output from
+        set-driven keys, condition, remapValue...) has no incoming
+        connection of its own: its value comes from the node's inputs,
+        so all of those are walked. Stopping at the output plug, as
+        before, called any utility-driven weight static and froze one
+        frame of facial animation into the USD rest pose.
+        """
+        if _depth > 64:
+            return False
+        node = sp.split(".", 1)[0]
+        ntype = cmds.nodeType(node)
+        if (ntype.startswith("animCurve")
+                or ntype in ("expression", "time", "motionPath",
+                             "pairBlend", "clip", "clipLibrary",
+                             "character")):
+            return False
+        attr = re.sub(r"\[\d+\]", "", sp.split(".", 1)[1]).split(".")[-1]
+        try:
+            computed = not cmds.attributeQuery(
+                attr, node=node, writable=True)
+        except Exception:
+            computed = True
+        if not computed:
+            return self._plug_is_effectively_static(
+                sp, _seen, _depth, _cache)
+        if node in _seen:
+            return True
+        _seen.add(node)
+        upstream = cmds.listConnections(
+            node, source=True, destination=False, plugs=True,
+            skipConversionNodes=True) or []
+        return all(
+            self._source_plug_is_static(up, _seen, _depth + 1, _cache)
+            for up in upstream)
 
     def _blendshape_is_static_on(self, bs):
         """True if every weight that drives blendShape *bs* resolves to
@@ -3341,13 +3375,24 @@ class Exporter(object):
                     continue
             except Exception:
                 continue
-            hist = cmds.listHistory(shp) or []
-            skins = cmds.ls(hist, type="skinCluster") or []
+            # This mesh's own deformer chain, input -> output. Plain
+            # listHistory also walks into other meshes (a joint riveted
+            # to another mesh pulls that mesh's blendShapes in), and
+            # splicing this mesh's points into their consumer would be
+            # wrong.
+            try:
+                chain = cmds.deformableShape(shp, chain=True) or []
+            except Exception:
+                chain = []
+            skins = [n for n in chain
+                     if cmds.nodeType(n) == "skinCluster"]
             if not skins:
                 continue
             sc = skins[0]
-            sc_hist = cmds.listHistory(sc) or []
-            for bs in cmds.ls(sc_hist, type="blendShape") or []:
+            sc_idx = chain.index(sc)
+            for bs in chain[:sc_idx]:
+                if cmds.nodeType(bs) != "blendShape":
+                    continue
                 if bs in seen_bs:
                     continue
                 seen_bs.add(bs)
@@ -3366,9 +3411,14 @@ class Exporter(object):
                         "(ambiguous outputs) on {}\n".format(bs))
                     continue
                 src_plug, dst_plug = pairs[0]
+                # Deformers between the blendShape and the skin stay live
+                # after the splice, so they are switched off for the
+                # snapshot; otherwise they would apply twice.
+                between = chain[chain.index(bs) + 1:sc_idx]
                 frozen = None
                 sc_env = None
                 sc_env_prev = None
+                between_prev = []
                 try:
                     shp_xform = cmds.listRelatives(
                         shp, parent=True, fullPath=True)[0]
@@ -3383,6 +3433,12 @@ class Exporter(object):
                     # by a live .inMesh connection.
                     sc_env = sc + ".envelope"
                     sc_env_prev = cmds.getAttr(sc_env)
+                    for node in between:
+                        plug = node + ".envelope"
+                        if cmds.objExists(plug):
+                            between_prev.append(
+                                (plug, cmds.getAttr(plug)))
+                            cmds.setAttr(plug, 0)
                     cmds.setAttr(sc_env, 0)
                     cmds.refresh(force=True)
                     frozen = cmds.duplicate(
@@ -3390,6 +3446,9 @@ class Exporter(object):
                         returnRootsOnly=True)[0]
                     cmds.setAttr(sc_env, sc_env_prev)
                     sc_env = None
+                    for plug, prev in between_prev:
+                        cmds.setAttr(plug, prev)
+                    between_prev = []
                     # Strip the duplicated deformer chain -> a
                     # static mesh holding the morphed base.
                     cmds.delete(frozen, constructionHistory=True)
@@ -3419,6 +3478,11 @@ class Exporter(object):
                             cmds.setAttr(sc_env, sc_env_prev)
                     except Exception:
                         pass
+                    for plug, prev in between_prev:
+                        try:
+                            cmds.setAttr(plug, prev)
+                        except Exception:
+                            pass
                     try:
                         if frozen and cmds.objExists(frozen):
                             cmds.delete(frozen)
@@ -3586,95 +3650,102 @@ class Exporter(object):
                 for gr in all_roots if gr
             )
 
-            info_grp = self._create_metadata_grp()
-
-            select_nodes = []
-            if camera and not cam_under_root:
-                select_nodes.append(camera)
-            select_nodes.extend(geo_roots)
-            select_nodes.extend(rig_roots)
-            select_nodes.extend(proxy_geos)
-            select_nodes.append(info_grp)
-
-            # Filter out empty / missing nodes
-            select_nodes = [
-                n for n in select_nodes
-                if n and cmds.objExists(n)]
-
-            # USD requires skinned meshes / skeletons to live under a
-            # SkelRoot.  If any geo root with blendshapes sits at the
-            # scene root (no parent transform), group everything under
-            # a temp wrapper so the exporter can promote it.
+            info_grp = None
             usd_wrapper = None
-            needs_wrapper = False
-            for node in select_nodes:
-                parent = cmds.listRelatives(
-                    node, parent=True, fullPath=True)
-                if not parent:
+            bypassed_blendshapes = None
+            baked_blendshapes = None
+            suppressed_normals = None
+            try:
+                info_grp = self._create_metadata_grp()
+
+                select_nodes = []
+                if camera and not cam_under_root:
+                    select_nodes.append(camera)
+                select_nodes.extend(geo_roots)
+                select_nodes.extend(rig_roots)
+                select_nodes.extend(proxy_geos)
+                select_nodes.append(info_grp)
+
+                # Filter out empty / missing nodes
+                select_nodes = [
+                    n for n in select_nodes
+                    if n and cmds.objExists(n)]
+
+                # USD requires skinned meshes / skeletons to live under a
+                # SkelRoot.  If any geo root with blendshapes sits at the
+                # scene root (no parent transform), group the world-level
+                # nodes under a temp wrapper so the exporter can promote it.
+                # Only world-level nodes are wrapped: moving them under an
+                # identity group at the world root changes nothing in world
+                # space, and ungrouping puts them straight back. Nodes that
+                # have a parent stay where they are (the exporter writes
+                # them at the stage root with their world transform).
+                world_nodes = [
+                    n for n in select_nodes
+                    if not cmds.listRelatives(n, parent=True, fullPath=True)]
+                needs_wrapper = False
+                for node in world_nodes:
                     shapes = cmds.listRelatives(
                         node, shapes=True, type="mesh",
                         fullPath=True) or []
-                    for shp in shapes:
-                        bs = cmds.listConnections(
-                            shp, type="blendShape") or []
-                        if bs:
-                            needs_wrapper = True
-                            break
+                    if any(cmds.listConnections(shp, type="blendShape")
+                           for shp in shapes):
+                        needs_wrapper = True
+                        break
                 if needs_wrapper:
-                    break
-            if needs_wrapper:
-                usd_wrapper = cmds.group(
-                    select_nodes, name="USD_SkelRoot_GRP")
-                select_nodes = [usd_wrapper]
+                    usd_wrapper = cmds.ls(cmds.group(
+                        world_nodes, name="USD_SkelRoot_GRP", world=True),
+                        long=True)[0]
+                    select_nodes = [usd_wrapper] + [
+                        n for n in select_nodes if n not in world_nodes]
 
-            cmds.select(select_nodes, replace=True)
+                cmds.select(select_nodes, replace=True)
 
-            usd_path = file_path.replace("\\", "/")
+                usd_path = file_path.replace("\\", "/")
 
-            sys.stderr.write(
-                LOG_PREFIX + " USD export: {}\n".format(usd_path))
+                sys.stderr.write(
+                    LOG_PREFIX + " USD export: {}\n".format(usd_path))
 
-            # Bypass any blendShape sitting downstream of a skinCluster
-            # before computing has_blendshapes -- UsdSkel can't
-            # represent post-skin blendshapes (v02 GenHuman rig's
-            # body-morph F_BLN), and mayaUSDExport silently drops
-            # topology when it sees that chain.
-            # One descendant-mesh sweep shared by all pre-steps below.
-            usd_meshes = self._meshes_under(select_nodes)
+                # Bypass any blendShape sitting downstream of a skinCluster
+                # before computing has_blendshapes -- UsdSkel can't
+                # represent post-skin blendshapes (v02 GenHuman rig's
+                # body-morph F_BLN), and mayaUSDExport silently drops
+                # topology when it sees that chain.
+                # One descendant-mesh sweep shared by all pre-steps below.
+                usd_meshes = self._meshes_under(select_nodes)
 
-            bypassed_blendshapes = self._bypass_postskin_blendshapes(
-                select_nodes, meshes=usd_meshes)
+                bypassed_blendshapes = self._bypass_postskin_blendshapes(
+                    select_nodes, meshes=usd_meshes)
 
-            # Bake always-on pre-skin blendshapes (e.g. the GenHuman
-            # body-morph) into the skin's input geometry.  mayaUSDExport
-            # collapses a statically-on sculpted delta target to a
-            # zero-offset blendShape, so the morph is lost and the
-            # character re-imports as the un-morphed base.  Freezing it
-            # in -- before has_blendshapes is computed, so the now
-            # disconnected blendShape is not counted -- makes the
-            # exporter see a plain skinned mesh whose rest pose already
-            # carries the morph.  See _bake_static_preskin_blendshapes.
-            baked_blendshapes = self._bake_static_preskin_blendshapes(
-                select_nodes, meshes=usd_meshes)
+                # Bake always-on pre-skin blendshapes (e.g. the GenHuman
+                # body-morph) into the skin's input geometry.  mayaUSDExport
+                # collapses a statically-on sculpted delta target to a
+                # zero-offset blendShape, so the morph is lost and the
+                # character re-imports as the un-morphed base.  Freezing it
+                # in -- before has_blendshapes is computed, so the now
+                # disconnected blendShape is not counted -- makes the
+                # exporter see a plain skinned mesh whose rest pose already
+                # carries the morph.  See _bake_static_preskin_blendshapes.
+                baked_blendshapes = self._bake_static_preskin_blendshapes(
+                    select_nodes, meshes=usd_meshes)
 
-            # Suppress baked normals on deforming meshes -- otherwise
-            # the exporter freezes rest-pose faceVarying normals that
-            # UsdSkel never deforms, and the re-imported character
-            # shades as if locked in bind pose. See
-            # _disable_deforming_mesh_normals.
-            suppressed_normals = self._disable_deforming_mesh_normals(
-                select_nodes, meshes=usd_meshes)
+                # Suppress baked normals on deforming meshes -- otherwise
+                # the exporter freezes rest-pose faceVarying normals that
+                # UsdSkel never deforms, and the re-imported character
+                # shades as if locked in bind pose. See
+                # _disable_deforming_mesh_normals.
+                suppressed_normals = self._disable_deforming_mesh_normals(
+                    select_nodes, meshes=usd_meshes)
 
-            # Only request blendshape export when there are
-            # actual blendShape nodes in the selection  -- avoids
-            # thousands of harmless but noisy USD plugin warnings.
-            has_blendshapes = False
-            for m in usd_meshes:
-                if cmds.listConnections(m, type="blendShape"):
-                    has_blendshapes = True
-                    break
+                # Only request blendshape export when there are
+                # actual blendShape nodes in the selection  -- avoids
+                # thousands of harmless but noisy USD plugin warnings.
+                has_blendshapes = False
+                for m in usd_meshes:
+                    if cmds.listConnections(m, type="blendShape"):
+                        has_blendshapes = True
+                        break
 
-            try:
                 # Note: mayaUSDExport has no worldspace flag  --
                 # transforms are exported in local/hierarchy space.
                 # Selected nodes whose parents are outside the
@@ -3712,12 +3783,16 @@ class Exporter(object):
                     baked_blendshapes)
                 self._restore_postskin_blendshapes(
                     bypassed_blendshapes)
+                # ungroup, never delete: deleting the wrapper would take
+                # the camera, rig and geo inside it with it.
                 if usd_wrapper and cmds.objExists(usd_wrapper):
                     try:
-                        cmds.delete(usd_wrapper)
-                    except Exception:
-                        pass
-                if cmds.objExists(info_grp):
+                        cmds.ungroup(usd_wrapper)
+                    except Exception as exc:
+                        self.log(
+                            "USD: could not remove temp group {}: {}"
+                            .format(usd_wrapper, exc))
+                if info_grp and cmds.objExists(info_grp):
                     try:
                         cmds.delete(info_grp)
                     except Exception:
