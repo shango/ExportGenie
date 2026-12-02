@@ -1169,7 +1169,9 @@ class Exporter(object):
                     pos = end + 1  # skip type name
                     attr_size = struct.unpack('<I', header[pos:pos + 4])[0]
                     pos += 4
-                    if attr_name == 'dataWindow':
+                    # displayWindow is the image's format; dataWindow
+                    # is only the stored pixels (a bbox or overscan).
+                    if attr_name == 'displayWindow':
                         xmin, ymin, xmax, ymax = struct.unpack(
                             '<iiii', header[pos:pos + 16])
                         return (xmax - xmin + 1, ymax - ymin + 1)
@@ -8999,8 +9001,25 @@ class Exporter(object):
 
     @staticmethod
     def _escape_jsx_string(name):
-        """Escape a name for use in a JavaScript string literal."""
-        return name.replace("\\", "\\\\").replace("'", "\\'")
+        """Escape text for a single-quoted JavaScript string literal.
+
+        Backslash and quote are escaped; anything outside printable
+        ASCII (accents, CJK, control characters, line breaks) becomes a
+        \\uXXXX escape, so the literal survives however After Effects
+        decodes the file.
+        """
+        out = []
+        for ch in name:
+            if ch in "\\'":
+                out.append("\\" + ch)
+            elif " " <= ch <= "~":
+                out.append(ch)
+            else:
+                data = ch.encode("utf-16-be")
+                for i in range(0, len(data), 2):
+                    out.append("\\u{:04x}".format(
+                        (data[i] << 8) | data[i + 1]))
+        return "".join(out)
 
     @staticmethod
     def _jsx_header(scene_name):
@@ -9087,13 +9106,21 @@ class Exporter(object):
         unit system. We convert from whatever Maya's linear unit is to
         match that convention.
         """
+        return 10.0 * Exporter._cm_per_ui_unit() / 2.54
+
+    @staticmethod
+    def _cm_per_ui_unit():
+        """Centimeters in one of the scene's linear UI units.
+
+        Matrices (xform -matrix, getAttr .worldMatrix) are always in
+        centimeters; bounding boxes and translate are in UI units.
+        """
         unit = cmds.currentUnit(query=True, linear=True)
         cm_per_unit = {
             'mm': 0.1, 'cm': 1.0, 'in': 2.54,
             'ft': 30.48, 'yd': 91.44, 'm': 100.0,
         }
-        cmu = cm_per_unit.get(unit, 1.0)
-        return 10.0 * cmu / 2.54
+        return cm_per_unit.get(unit, 1.0)
 
     @staticmethod
     def _get_image_plane_path(camera):
@@ -9888,17 +9915,16 @@ class Exporter(object):
                             time=None):
         """Convert a Maya node's world-space transform to AE position + rotation.
 
-        Position comes from the world matrix (correct absolute placement).
-        Rotation comes from the *local* (object-space) matrix so that any
-        parent-group orientation (e.g. a SynthEyes tracking group that
-        converts Z-up to Y-up) is excluded  -- matching the behaviour of
-        direct SynthEyes-to-AE exports.
-        World-space scale is also returned (from the world matrix) so
-        callers can account for parent scale.
+        Position, rotation and scale all come from the world matrix,
+        so a layer lands where Maya shows the node however its parents
+        are placed. (Rotation used to come from the local matrix to
+        drop a SynthEyes Z-up group; that only agreed with the world
+        positions when no parent was rotated, and turned the camera
+        and meshes against their own positions when one was.)
 
-        When *time* is given the matrices are read with timed getAttr
-        calls, which evaluate only this node's chain -- no timeline
-        scrub, no whole-scene evaluation, no viewport redraw.
+        When *time* is given the matrix is read with a timed getAttr,
+        which evaluates only this node's chain -- no timeline scrub,
+        no whole-scene evaluation, no viewport redraw.
 
         Returns:
             tuple: ((x, y, z), (rx_deg, ry_deg, rz_deg), (sx, sy, sz))
@@ -9906,44 +9932,37 @@ class Exporter(object):
         if time is None:
             m = cmds.xform(
                 node, query=True, worldSpace=True, matrix=True)
-            ml = cmds.xform(
-                node, query=True, objectSpace=True, matrix=True)
         else:
             m = cmds.getAttr(node + ".worldMatrix", time=time)
-            ml = cmds.getAttr(node + ".matrix", time=time)
             if m and isinstance(m[0], (list, tuple)):
                 m = m[0]
-            if ml and isinstance(ml[0], (list, tuple)):
-                ml = ml[0]
 
-        # Position from world matrix translation (row 3, Maya row-major)
-        tx = m[12]
-        ty = m[13]
-        tz = m[14]
-        x_ae = tx * ae_scale + comp_cx
-        y_ae = -ty * ae_scale + comp_cy
-        z_ae = -tz * ae_scale
+        # Position from world matrix translation (row 3, Maya
+        # row-major). Matrices are in centimeters and ae_scale is per
+        # UI unit, so convert (a meters scene was 100x too far out).
+        k = ae_scale / Exporter._cm_per_ui_unit()
+        x_ae = m[12] * k + comp_cx
+        y_ae = -m[13] * k + comp_cy
+        z_ae = -m[14] * k
 
-        # World-space scale from world matrix column magnitudes
+        # World-space scale from world matrix row magnitudes
         sx = math.sqrt(m[0] ** 2 + m[1] ** 2 + m[2] ** 2)
         sy = math.sqrt(m[4] ** 2 + m[5] ** 2 + m[6] ** 2)
         sz = math.sqrt(m[8] ** 2 + m[9] ** 2 + m[10] ** 2)
+        rows = []
+        for i, length in enumerate((sx, sy, sz)):
+            length = length if length > 1e-9 else 1.0
+            rows.append([m[4 * i + j] / length for j in range(3)])
 
-        # --- Rotation from LOCAL matrix (excludes parent group rotation) ---
-        lsx = math.sqrt(ml[0] ** 2 + ml[1] ** 2 + ml[2] ** 2)
-        lsy = math.sqrt(ml[4] ** 2 + ml[5] ** 2 + ml[6] ** 2)
-        lsz = math.sqrt(ml[8] ** 2 + ml[9] ** 2 + ml[10] ** 2)
-        if lsx < 1e-9:
-            lsx = 1.0
-        if lsy < 1e-9:
-            lsy = 1.0
-        if lsz < 1e-9:
-            lsz = 1.0
+        return (x_ae, y_ae, z_ae), Exporter._ae_euler_from_rows(rows), \
+            (sx, sy, sz)
 
-        # Normalized local rotation matrix rows
-        r00 = ml[0] / lsx;  r01 = ml[1] / lsx;  r02 = ml[2] / lsx
-        r10 = ml[4] / lsy;  r11 = ml[5] / lsy;  r12 = ml[6] / lsy
-        r20 = ml[8] / lsz;  r21 = ml[9] / lsz;  r22 = ml[10] / lsz
+    @staticmethod
+    def _ae_euler_from_rows(rows):
+        """AE rotation X/Y/Z in degrees for a Maya rotation given as its
+        three normalized rows (the local X, Y, Z axes in world space,
+        Maya's row-major layout)."""
+        (r00, r01, r02), (r10, r11, r12), (r20, r21, r22) = rows
 
         # Apply coordinate transform T * R * T  (T = diag(1, -1, -1))
         # TRT_row = [[r00, -r01, -r02], [-r10, r11, r12], [-r20, r21, r22]]
@@ -9964,11 +9983,32 @@ class Exporter(object):
             rx_ae = 0.0
             rz_ae = math.atan2(-r01, r11)
 
-        rx_deg = math.degrees(rx_ae)
-        ry_deg = math.degrees(ry_ae)
-        rz_deg = math.degrees(rz_ae)
+        return (math.degrees(rx_ae), math.degrees(ry_ae),
+                math.degrees(rz_ae))
 
-        return (x_ae, y_ae, z_ae), (rx_deg, ry_deg, rz_deg), (sx, sy, sz)
+    @staticmethod
+    def _continuous_euler(prev, rot):
+        """The AE rotation equal to *rot* that keys smoothly after
+        *prev* (both X/Y/Z degrees).
+
+        Each frame is decomposed on its own, so angles wrap at +-180 and
+        can switch to the other equivalent triple (x+180, 180-y, z+180);
+        keyed as-is, After Effects spins the layer the long way round
+        between those frames. Both triples are shifted by whole turns
+        to sit nearest *prev* and the closer one is used.
+        """
+        if prev is None:
+            return rot
+        a, b, g = rot
+        best = None
+        for cand in ((a, b, g), (a + 180.0, 180.0 - b, g + 180.0)):
+            shifted = tuple(
+                v + 360.0 * round((p - v) / 360.0)
+                for v, p in zip(cand, prev))
+            dist = sum(abs(v - p) for v, p in zip(shifted, prev))
+            if best is None or dist < best[0]:
+                best = (dist, shifted)
+        return best[1]
 
     # --- JSX Camera ---
 
@@ -9982,8 +10022,42 @@ class Exporter(object):
             return jsx
         cam_shape = shapes[0]
 
-        h_aperture_inches = cmds.getAttr(cam_shape + ".horizontalFilmAperture")
-        h_aperture_mm = h_aperture_inches * 25.4
+        # AE zoom is the camera-to-film distance in comp pixels, along
+        # whichever film axis Maya fits to the frame (filmFit): the
+        # horizontal aperture against the comp width, or the vertical
+        # one against its height.
+        h_aperture_mm = cmds.getAttr(
+            cam_shape + ".horizontalFilmAperture") * 25.4
+        v_aperture_mm = cmds.getAttr(
+            cam_shape + ".verticalFilmAperture") * 25.4
+        film_fit = cmds.getAttr(cam_shape + ".filmFit")
+        res_aspect = comp_width / float(comp_height)
+        film_aspect = h_aperture_mm / v_aperture_mm
+        if film_fit == 2:          # Vertical
+            fit_horizontal = False
+        elif film_fit == 0:        # Fill
+            fit_horizontal = res_aspect >= film_aspect
+        elif film_fit == 3:        # Overscan
+            fit_horizontal = res_aspect < film_aspect
+        else:                      # Horizontal
+            fit_horizontal = True
+        if fit_horizontal:
+            zoom_px, zoom_aperture_mm = comp_width, h_aperture_mm
+        else:
+            zoom_px, zoom_aperture_mm = comp_height, v_aperture_mm
+        # An AE camera has no film offset or anamorphic squeeze.
+        squeeze = cmds.getAttr(cam_shape + ".lensSqueezeRatio")
+        offset = (cmds.getAttr(cam_shape + ".horizontalFilmOffset"),
+                  cmds.getAttr(cam_shape + ".verticalFilmOffset"))
+        if abs(squeeze - 1.0) > 1e-6 or any(
+                abs(o) > 1e-6 for o in offset):
+            self.log("JSX: camera has a film offset or lens squeeze "
+                     "that After Effects can't reproduce. See Script "
+                     "Editor.")
+            sys.stderr.write(
+                LOG_PREFIX + " JSX camera {}: lensSqueezeRatio={}, "
+                "film offset={} are not carried into AE.\n".format(
+                    camera, squeeze, offset))
 
         layer_var = "camera_{}".format(self._sanitize_jsx_var(camera))
         layer_name = self._escape_jsx_string(camera)
@@ -10010,17 +10084,19 @@ class Exporter(object):
             destination=False))
         static_focal = (None if fl_animated
                         else cmds.getAttr(cam_shape + ".focalLength"))
+        rot = None
         for frame in range(int(start_frame), int(end_frame) + 1):
-            pos, rot, _ = self._world_matrix_to_ae(
+            pos, frame_rot, _ = self._world_matrix_to_ae(
                 camera, ae_scale, comp_cx, comp_cy, time=frame
             )
+            rot = self._continuous_euler(rot, frame_rot)
 
             if fl_animated:
                 focal_length = cmds.getAttr(
                     cam_shape + ".focalLength", time=frame)
             else:
                 focal_length = static_focal
-            ae_zoom = focal_length * comp_width / h_aperture_mm
+            ae_zoom = focal_length * zoom_px / zoom_aperture_mm
 
             time_sec = (frame - start_frame) / fps
 
@@ -10064,18 +10140,20 @@ class Exporter(object):
 
     @staticmethod
     def _read_exr_dimensions(path):
-        """Read just the dataWindow from an EXR header and return
+        """Read just the displayWindow (the format; the dataWindow can
+        be a bbox or overscan) from an EXR header and return
         (width, height). Returns None on any failure.
 
         Lightweight: parses only enough of the header to find the
-        dataWindow attribute, then stops -- no decompression, no
+        displayWindow attribute, then stops -- no decompression, no
         scanline read.
         """
         if not path or not os.path.isfile(path):
             return None
         try:
             # 64 KB: headers with big channel lists / metadata can
-            # push dataWindow past 4 KB, which silently returned None.
+            # push the window attributes past 4 KB, which silently
+            # returned None.
             with open(path, "rb") as f:
                 head = f.read(65536)
             magic = head[:4]
@@ -10094,7 +10172,7 @@ class Exporter(object):
                 pos += 4
                 attr_data = head[pos:pos + attr_size]
                 pos += attr_size
-                if attr_name == "dataWindow" and len(attr_data) >= 16:
+                if attr_name == "displayWindow" and len(attr_data) >= 16:
                     x1, y1, x2, y2 = struct.unpack("<iiii", attr_data[:16])
                     return (x2 - x1 + 1, y2 - y1 + 1)
             return None
@@ -10105,9 +10183,13 @@ class Exporter(object):
     def _read_exr_float(path):
         """Minimal OpenEXR reader for scanline float/half EXRs.
 
-        Supports uncompressed, ZIP (16-line), and ZIPS (1-line)
-        compression.  Returns numpy (H, W, 2) float32 array with
-        R in channel 0 and G in channel 1.
+        Supports single-part scanline files with uncompressed, ZIP
+        (16-line), and ZIPS (1-line) compression.  Returns numpy
+        (H, W, 2) float32 array with u (R) in channel 0 and v (G) in
+        channel 1, covering the displayWindow: pixels stored outside
+        it are dropped and any part of it with no stored pixels
+        repeats the nearest edge, so normalized coordinates always
+        mean the image's format.
         """
         import zlib
 
@@ -10126,12 +10208,28 @@ class Exporter(object):
                 chunks.append(chunk)
         data = b''.join(chunks)
 
+        # Version field flags: tiled (0x200), deep (0x800) and
+        # multi-part (0x1000) files lay their data out differently and
+        # would decode as garbage here.
+        flags = struct.unpack('<I', data[4:8])[0]
+        layout = [name for bit, name in ((0x200, "tiled"),
+                                         (0x800, "deep"),
+                                         (0x1000, "multi-part"))
+                  if flags & bit]
+        if layout:
+            raise RuntimeError(
+                "Unsupported EXR layout ({}): {}.\n"
+                "STMap EXRs must be single-part scanline files. "
+                "Re-export as scanline.".format(
+                    ", ".join(layout), os.path.basename(path)))
+
         pos = 8  # skip magic + version
 
         # --- Parse header ---
         channels = []  # [(name, pixel_type, x_sampling, y_sampling)]
         compression = 0
         data_window = (0, 0, 0, 0)
+        display_window = None
 
         while True:
             # Attribute name
@@ -10169,6 +10267,8 @@ class Exporter(object):
                 compression = attr_data[0]
             elif attr_name == 'dataWindow':
                 data_window = struct.unpack('<iiii', attr_data)
+            elif attr_name == 'displayWindow':
+                display_window = struct.unpack('<iiii', attr_data)
 
         x1, y1, x2, y2 = data_window
         w = x2 - x1 + 1
@@ -10204,11 +10304,22 @@ class Exporter(object):
             offsets.append(struct.unpack('<Q', data[pos:pos + 8])[0])
             pos += 8
 
-        # Build channel name → index map (channels are stored
-        # alphabetically in EXR, e.g. B, G, R)
-        ch_index = {ch[0]: i for i, ch in enumerate(channels)}
-        r_idx = ch_index.get('R', 0)
-        g_idx = ch_index.get('G', 1 if len(channels) > 1 else 0)
+        # Find u and v by name (channels are stored alphabetically in
+        # EXR, e.g. B, G, R): R/G, or u/v, also inside a layer
+        # ("stmap.R"). Falling back to the first two channels read B
+        # and A, or a depth channel, as the map.
+        def _find_channel(names):
+            for i, ch in enumerate(channels):
+                if ch[0].rsplit(".", 1)[-1] in names:
+                    return i
+            return None
+        r_idx = _find_channel(("R", "r", "u", "U"))
+        g_idx = _find_channel(("G", "g", "v", "V"))
+        if r_idx is None or g_idx is None:
+            raise RuntimeError(
+                "STMap EXR has no R/G (or u/v) channels: {} has {}."
+                .format(os.path.basename(path),
+                        ", ".join(ch[0] for ch in channels) or "none"))
 
         # Allocate output: only R and G are ever consumed (STMap
         # u/v), so 2 channels -- a 4K RGBA float32 buffer would waste
@@ -10290,18 +10401,35 @@ class Exporter(object):
                             ch_data, dtype='<u4').astype(np.float32)
                     pixels[y_row, :len(vals), out_ch] = vals
 
+        if display_window and display_window != tuple(data_window):
+            dx1, dy1, dx2, dy2 = display_window
+            # Edge-pad the stored pixels out to cover the display
+            # window, then cut the display window out of them.
+            pad = ((max(0, y1 - dy1), max(0, dy2 - y2)),
+                   (max(0, x1 - dx1), max(0, dx2 - x2)),
+                   (0, 0))
+            if any(a or b for a, b in pad[:2]):
+                pixels = np.pad(pixels, pad, mode="edge")
+            ox, oy = min(x1, dx1), min(y1, dy1)
+            pixels = np.ascontiguousarray(
+                pixels[dy1 - oy:dy2 - oy + 1, dx1 - ox:dx2 - ox + 1])
+
         return pixels
 
     @staticmethod
     def _sample_stmap(pixels, img_w, img_h, norm_x, norm_y):
-        """Sample the STMap at normalised (0-1) coordinates.
+        """Sample the STMap at normalized (0-1) coordinates.
 
         Returns (u, v) from the R and G channels using bilinear
         interpolation.  Coordinates outside [0,1] are clamped.
         ``pixels`` is a numpy array of shape (height, width, 2).
+
+        Pixel centers sit at (i + 0.5) / size, the STMap convention
+        (an identity map stores exactly that), so a normalized
+        coordinate is pixel position norm * size - 0.5.
         """
-        fx = max(0.0, min(norm_x * (img_w - 1), img_w - 1.001))
-        fy = max(0.0, min(norm_y * (img_h - 1), img_h - 1.001))
+        fx = max(0.0, min(norm_x * img_w - 0.5, img_w - 1.001))
+        fy = max(0.0, min(norm_y * img_h - 0.5, img_h - 1.001))
         ix = int(fx)
         iy = int(fy)
         dx = fx - ix
@@ -10357,18 +10485,42 @@ class Exporter(object):
         # are often clipped or invalid (lens models don't cover the
         # full frame boundary), causing all border anchors to collapse
         # to a single point.  Linear extrapolation from the two nearest
-        # interior points gives correct edge behaviour.
+        # interior points gives correct edge behavior.  With overscan,
+        # every ring that samples outside the map was clamped to its
+        # edge, not just the outermost: all of them are extrapolated.
         n = grid_res + 1
+
+        def _outside(samples):
+            lo = max(1, sum(1 for t in samples if t < 0.0))
+            hi = max(1, sum(1 for t in samples if t > 1.0))
+            # Keep at least two real samples to extrapolate from.
+            while lo + hi > n - 2:
+                if lo >= hi:
+                    lo -= 1
+                else:
+                    hi -= 1
+            return lo, hi
+
+        lo_x, hi_x = _outside([grid[0][x][4] for x in range(n)])
+        lo_y, hi_y = _outside([grid[y][0][5] for y in range(n)])
         # Left / right columns for interior rows first
-        for y in range(1, n - 1):
+        for y in range(lo_y, n - hi_y):
             for idx in (2, 3):  # dst_x, dst_y
-                grid[y][0][idx] = 2 * grid[y][1][idx] - grid[y][2][idx]
-                grid[y][-1][idx] = 2 * grid[y][-2][idx] - grid[y][-3][idx]
+                for x in range(lo_x - 1, -1, -1):
+                    grid[y][x][idx] = (2 * grid[y][x + 1][idx]
+                                       - grid[y][x + 2][idx])
+                for x in range(n - hi_x, n):
+                    grid[y][x][idx] = (2 * grid[y][x - 1][idx]
+                                       - grid[y][x - 2][idx])
         # Top / bottom rows for all columns (uses already-fixed edges)
         for x in range(n):
             for idx in (2, 3):
-                grid[0][x][idx] = 2 * grid[1][x][idx] - grid[2][x][idx]
-                grid[-1][x][idx] = 2 * grid[-2][x][idx] - grid[-3][x][idx]
+                for y in range(lo_y - 1, -1, -1):
+                    grid[y][x][idx] = (2 * grid[y + 1][x][idx]
+                                       - grid[y + 2][x][idx])
+                for y in range(n - hi_y, n):
+                    grid[y][x][idx] = (2 * grid[y - 1][x][idx]
+                                       - grid[y - 2][x][idx])
 
         return grid
 
@@ -10593,7 +10745,8 @@ class Exporter(object):
         """
         jsx = []
         safe_var = re.sub(r'[^A-Za-z0-9_]', '_', label)
-        jsx_ffx = ffx_filename.replace("\\", "/")
+        jsx_ffx = Exporter._escape_jsx_string(
+            ffx_filename.replace("\\", "/"))
 
         jsx.append("// Mesh Warp: {}".format(label))
         jsx.append("var _scriptDir_{v} = (new File($.fileName)).parent;".format(
@@ -10610,7 +10763,8 @@ class Exporter(object):
         jsx.append(
             "    var adj_{v} = comp.layers.addSolid("
             "[0,0,0], '{lbl}', comp.width, comp.height, 1.0, {dur});".format(
-                v=safe_var, lbl=label, dur=duration))
+                v=safe_var, lbl=Exporter._escape_jsx_string(label),
+                dur=duration))
         jsx.append(
             "    adj_{v}.adjustmentLayer = true;".format(v=safe_var))
         jsx.append(
@@ -10619,7 +10773,9 @@ class Exporter(object):
             "    adj_{v}.applyPreset(ffxFile_{v});".format(v=safe_var))
         # Rename the Mesh Warp effect so it reads as
         # "undistort" / "distort" in the Effect Controls panel.
-        effect_name = "undistort" if label == "Undistort" else "distort"
+        # (label is "Lens Undistort" / "Lens Redistort".)
+        effect_name = ("undistort" if label.endswith("Undistort")
+                       else "distort")
         jsx.append(
             "    for (var i_{v} = adj_{v}.Effects.numProperties; "
             "i_{v} >= 1; i_{v}--) {{".format(v=safe_var))
@@ -10748,8 +10904,9 @@ class Exporter(object):
         running script's parent folder via ``$.fileName``.
         """
         jsx = []
-        # Normalise path separators for JSX (forward slashes)
-        jsx_path = image_path.replace("\\", "/")
+        # Normalize path separators for JSX (forward slashes)
+        jsx_path = Exporter._escape_jsx_string(
+            image_path.replace("\\", "/"))
 
         jsx.append("// Source footage")
         # Resolve relative paths against the JSX file's directory
@@ -10794,9 +10951,12 @@ class Exporter(object):
         """Generate JSX that creates an AE solid to represent a Maya plane.
 
         A simple quad in Maya becomes a 3-D solid in AE (matching the
-        SynthEyes direct-export behaviour).  The solid is created at comp
-        dimensions, rotated rx=-90 to lie on the ground plane, and scaled
-        to match the Maya plane's world-space extent.
+        SynthEyes direct-export behavior).  The solid is created at comp
+        dimensions, then turned and scaled to lie exactly on the Maya
+        plane: whichever two of its local axes it spans (a ground
+        plane, a wall, a card), sized by its local extent times its
+        world scale, centered on its world bounding box.  Read once at
+        the current frame (the export pins it to the start frame).
         """
         jsx = []
         short_name = geo_child.rsplit("|", 1)[-1]
@@ -10805,17 +10965,30 @@ class Exporter(object):
         comp_cx = comp_width / 2.0
         comp_cy = comp_height / 2.0
 
-        # Plane world-space bounding box → dimensions
-        bbox = cmds.exactWorldBoundingBox(geo_child)
-        plane_w = abs(bbox[3] - bbox[0])  # X extent
-        plane_d = abs(bbox[5] - bbox[2])  # Z extent
+        # The plane spans its two largest local extents (axes i, j).
+        # Shape bounding box size is object space, in UI units.
+        shape = (cmds.listRelatives(
+            geo_child, shapes=True, type="mesh", fullPath=True) or [None])[0]
+        local_size = list(cmds.getAttr(shape + ".boundingBoxSize")[0])
+        ax_i, ax_j = sorted(sorted(
+            range(3), key=lambda a: local_size[a])[1:])
+        _, _, ws = self._world_matrix_to_ae(
+            geo_child, ae_scale, comp_cx, comp_cy)
 
         # Solid scale: map comp-sized solid to Maya-plane AE dimensions
-        ae_w = plane_w * ae_scale
-        ae_d = plane_d * ae_scale
+        ae_w = local_size[ax_i] * ws[ax_i] * ae_scale
+        ae_d = local_size[ax_j] * ws[ax_j] * ae_scale
         scale_x = ae_w / comp_width * 100.0
         scale_y = ae_d / comp_height * 100.0
         scale_z = 100.0
+
+        if cmds.listConnections(
+                ["{}.{}".format(geo_child, a) for a in (
+                    "tx", "ty", "tz", "rx", "ry", "rz",
+                    "sx", "sy", "sz")],
+                source=True, destination=False):
+            self.log("JSX: plane '{}' is animated; its AE solid holds "
+                     "the start frame.".format(short_name))
 
         jsx.append(
             "var {v} = comp.layers.addSolid("
@@ -10825,16 +10998,36 @@ class Exporter(object):
         jsx.append("{v}.shy = true;".format(v=layer_var))
         jsx.append("")
 
-        pos, rot, _ = self._world_matrix_to_ae(
-            geo_child, ae_scale, comp_cx, comp_cy
-        )
-        # Solid starts in XY; rx=-90 puts it on the ground (XZ).
-        # Compose with any local rotation the plane may have.
-        rx_final = rot[0] - 90.0
+        # Orientation: the solid's X runs along the plane's axis i, its
+        # Y along axis j and its Z along the normal. As a Maya frame
+        # (rows = where each solid axis points in world), that is
+        # (R e_i, -R e_j, -R (e_i x e_j)) with R the plane's world
+        # rotation -- for a ground plane, the old fixed rx=-90.
+        m = cmds.xform(geo_child, query=True, worldSpace=True,
+                       matrix=True)
+        axes = []
+        for a in range(3):
+            row = m[4 * a:4 * a + 3]
+            length = math.sqrt(sum(c * c for c in row)) or 1.0
+            axes.append([c / length for c in row])
+        ui, uj = axes[ax_i], axes[ax_j]
+        normal = [ui[1] * uj[2] - ui[2] * uj[1],
+                  ui[2] * uj[0] - ui[0] * uj[2],
+                  ui[0] * uj[1] - ui[1] * uj[0]]
+        rot = self._ae_euler_from_rows(
+            [ui, [-c for c in uj], [-c for c in normal]])
+
+        # Position: the center of the quad (its world bounding box
+        # center), which need not be its pivot.
+        bbox = cmds.exactWorldBoundingBox(geo_child)
+        center = [(bbox[a] + bbox[a + 3]) * 0.5 for a in range(3)]
+        pos = (center[0] * ae_scale + comp_cx,
+               -center[1] * ae_scale + comp_cy,
+               -center[2] * ae_scale)
 
         jsx.append("{v}.position.setValue([{x:.10f}, {y:.10f}, {z:.10f}]);".format(
             v=layer_var, x=pos[0], y=pos[1], z=pos[2]))
-        jsx.append("{v}.rotationX.setValue({:.10f});".format(rx_final, v=layer_var))
+        jsx.append("{v}.rotationX.setValue({:.10f});".format(rot[0], v=layer_var))
         jsx.append("{v}.rotationY.setValue({:.10f});".format(rot[1], v=layer_var))
         jsx.append("{v}.rotationZ.setValue({:.10f});".format(rot[2], v=layer_var))
         jsx.append("{v}.scale.setValue([{:.10f}, {:.10f}, {:.10f}]);".format(
@@ -10910,10 +11103,12 @@ class Exporter(object):
             jsx.append("var rotZArray = new Array();")
             jsx.append("var scaleArray = new Array();")
 
+            rot = None
             for frame in range(int(start_frame), int(end_frame) + 1):
-                pos, rot, ws = self._world_matrix_to_ae(
+                pos, frame_rot, ws = self._world_matrix_to_ae(
                     geo_child, ae_scale, comp_cx, comp_cy, time=frame
                 )
+                rot = self._continuous_euler(rot, frame_rot)
                 sx = ws[0] * scale_factor
                 sy = ws[1] * scale_factor
                 sz = ws[2] * scale_factor
@@ -11085,7 +11280,8 @@ class Exporter(object):
             work_comp_name = scene_base + "_work"
             jsx_lines.append(
                 "var comp = app.project.items.addComp('{name}', {w}, {h}, 1.0, {dur}, {fps});".format(
-                    name=work_comp_name, w=comp_width, h=comp_height,
+                    name=self._escape_jsx_string(work_comp_name),
+                    w=comp_width, h=comp_height,
                     dur=duration, fps=fps
                 )
             )
@@ -11246,14 +11442,19 @@ class Exporter(object):
                             raw_plate, jsx_dir)
                     except ValueError:
                         raw_plate_jsx = raw_plate
-                    raw_plate_jsx = raw_plate_jsx.replace("\\", "/")
+                    # Relative only if relpath worked (it can't across
+                    # drives): test the path we write, not the input.
+                    raw_plate_is_abs = os.path.isabs(raw_plate_jsx)
+                    raw_plate_jsx = self._escape_jsx_string(
+                        raw_plate_jsx.replace("\\", "/"))
 
                     jsx_lines.append("// Outer comp - raw plate "
                                      "resolution")
                     jsx_lines.append(
                         "var outerComp = app.project.items.addComp("
                         "'{name}', {w}, {h}, 1.0, {dur}, {fps});"
-                        .format(name=outer_comp_name,
+                        .format(name=self._escape_jsx_string(
+                                    outer_comp_name),
                                 w=raw_w, h=raw_h,
                                 dur=duration, fps=fps))
                     jsx_lines.append(
@@ -11265,7 +11466,7 @@ class Exporter(object):
 
                     # Import raw plate footage
                     jsx_lines.append("// Raw plate footage")
-                    if not os.path.isabs(raw_plate):
+                    if not raw_plate_is_abs:
                         jsx_lines.append(
                             "var _rawDir = (new File($.fileName))"
                             ".parent;")
@@ -11348,7 +11549,8 @@ class Exporter(object):
                         jsx_lines.append(
                             "var rdFfx = new File("
                             "_rdDir.fsName + '/' + '{}');"
-                            .format(redistort_ffx))
+                            .format(self._escape_jsx_string(
+                                redistort_ffx)))
                         jsx_lines.append(
                             "if (rdFfx.exists) {")
                         jsx_lines.append(
@@ -11387,7 +11589,9 @@ class Exporter(object):
             jsx_lines.extend(footer)
 
             # Write JSX file
-            with open(jsx_path, "w") as f:
+            # UTF-8: a scene name in a // comment can hold any
+            # character; string literals are already ASCII-escaped.
+            with open(jsx_path, "w", encoding="utf-8") as f:
                 f.write("\n".join(jsx_lines))
 
             return True
@@ -11967,7 +12171,10 @@ class Exporter(object):
         owned_emitted = False
         for ln in block:
             if ln.startswith(" name "):
-                out.append(" name " + abs_nk)
+                # Quoted, with Tcl's specials escaped: a bare path with
+                # a space (or brackets) misparses when Nuke loads it.
+                out.append(' name "{}"'.format(
+                    re.sub(r'([\\"\[\]$])', r"\\\1", abs_nk)))
                 out.append(proj_dir_line)
                 out.append(fps_line)
                 owned_emitted = True
