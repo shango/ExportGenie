@@ -105,7 +105,8 @@ CAMERA_SCALE_TOLERANCE = 1e-3      # how far a camera's scale may drift from
 WITNESS_STANDOFF_GEO_KEYWORDS = ("genhuman", "genman", "lineup")
 SCENE_LINEAR_UNIT = "cm"           # studio standard; any other unit warns
 GENHUMAN_MESH_NAME = "GenHuman_body_mesh"   # scale reference, any namespace
-EXPORT_FOLDER_SUFFIX = "prePro3d"         # <shot>_<plate>_prePro3d, unversioned
+EXPORT_FOLDER_SUFFIX = "prePro_3D"        # <shot>_<plate>_prePro_3D, unversioned
+EXPORT_PARENT_FOLDER = "_prePro_3D"       # holds every plate's shot folder
 GENHUMAN_HEIGHT_RANGE_CM = (140.0, 210.0)   # plausible standing height; a
                                    # GenHuman outside this on the start
                                    # frame means the rig or the track has
@@ -419,7 +420,7 @@ class FolderManager(object):
             tag: Naming tag for export files (ma, fbx, abc).
                  "cam" for Camera Track, "charMM" for Matchmove,
                  "KTHead" for Face Track.
-            qc_tag: Naming tag for QC playblast files (mov, png, mp4).
+            qc_tag: Naming tag for the QC playblast .mp4 files.
                     Defaults to *tag*, so each product's movie carries
                     its own name (cam / charMM / KTHead).
             folder_name: Full export folder name. When provided, used
@@ -427,11 +428,12 @@ class FolderManager(object):
                 scene_base_name.
 
         Returns:
-            dict: {"ma": path, "fbx": path, "abc": path, "mov": path, ...}
+            dict: {"ma": path, "fbx": path, "abc": path, "mp4": path, ...}
         """
         paths = {}
-        dir_name = folder_name if folder_name else scene_base_name
-        dir_path = os.path.join(export_root, dir_name)
+        dir_path = FolderManager.product_dir(
+            export_root, folder_name or scene_base_name,
+            scene_base_name, tag, version_str)
         for fmt, ext in [("ma", ".ma"), ("fbx", ".fbx"), ("abc", ".abc"),
                          ("usd", ".usd"), ("nk", ".nk")]:
             file_name = "{base}_{tag}_{ver}{ext}".format(
@@ -443,11 +445,6 @@ class FolderManager(object):
         qc_base = "{base}_{tag}_{ver}".format(
             base=scene_base_name, tag=qc_tag, ver=version_str
         )
-        paths["mov"] = os.path.join(dir_path, qc_base + ".mov")
-        # PNG sequence: subfolder with same base name
-        png_dir = os.path.join(dir_path, qc_base)
-        paths["png_dir"] = png_dir
-        paths["png_file"] = os.path.join(png_dir, qc_base)
         # MP4 (ffmpeg) output and temp directory
         paths["mp4"] = os.path.join(dir_path, qc_base + ".mp4")
         mp4_tmp_dir = os.path.join(dir_path, "_tmp_mp4")
@@ -491,6 +488,30 @@ class FolderManager(object):
                 os.makedirs(dir_path)
 
     @staticmethod
+    def shot_dir(export_root, folder_name):
+        """<root>/_prePro_3D/<shot>_<plate>_prePro_3D.
+
+        The root is the shot folder; _prePro_3D is added under it unless
+        the artist already picked the _prePro_3D folder or the plate
+        folder itself.
+        """
+        root_leaf = os.path.basename(os.path.normpath(export_root)) \
+            if export_root else ""
+        if root_leaf and root_leaf.lower() == folder_name.lower():
+            return export_root
+        if root_leaf.lower() == EXPORT_PARENT_FOLDER.lower():
+            return os.path.join(export_root, folder_name)
+        return os.path.join(export_root, EXPORT_PARENT_FOLDER, folder_name)
+
+    @staticmethod
+    def product_dir(export_root, folder_name, scene_base_name, tag,
+                    version_str):
+        """Versioned folder of one product, e.g. .../<base>_cam_v04."""
+        return os.path.join(
+            FolderManager.shot_dir(export_root, folder_name),
+            "{}_{}_{}".format(scene_base_name, tag, version_str))
+
+    @staticmethod
     def build_ae_export_paths(export_root, scene_base_name, version_str,
                               geo_names, folder_name=None):
         """Build export paths for AE JSX + OBJ files.
@@ -505,10 +526,14 @@ class FolderManager(object):
         Returns:
             dict: {"jsx": full_path, "obj": {geo_name: full_path, ...}}
         """
-        main_dir_name = folder_name if folder_name else scene_base_name
+        # AE output is Camera Track only, so it lives in the cam folder.
         ae_dir_name = "{base}_afterEffects_{ver}".format(
             base=scene_base_name, ver=version_str)
-        ae_dir = os.path.join(export_root, main_dir_name, ae_dir_name)
+        ae_dir = os.path.join(
+            FolderManager.product_dir(
+                export_root, folder_name or scene_base_name,
+                scene_base_name, "cam", version_str),
+            ae_dir_name)
         jsx_name = "{base}_ae_{ver}.jsx".format(
             base=scene_base_name, ver=version_str
         )
@@ -537,31 +562,6 @@ class FolderManager(object):
         ae_dir = os.path.dirname(ae_paths["jsx"])
         if not os.path.exists(ae_dir):
             os.makedirs(ae_dir)
-
-    @staticmethod
-    def resolve_versioned_dir(export_root, scene_base_name, version_str):
-        """Ensure the export directory exists.
-
-        The folder name is the user-supplied export name (scene_base_name).
-
-        Returns:
-            str: Path to the export directory.
-        """
-        target_dir = os.path.join(export_root, scene_base_name)
-        return target_dir
-
-    @staticmethod
-    def resolve_ae_dir(parent_dir, scene_base_name, version_str):
-        """Ensure the AE export subdirectory exists.
-
-        Returns:
-            str: Path to the AE directory.
-        """
-        target_name = "{base}_afterEffects_{ver}".format(
-            base=scene_base_name, ver=version_str)
-        target_dir = os.path.join(parent_dir, target_name)
-
-        return target_dir
 
 
 # ---------------------------------------------------------------------------
@@ -866,122 +866,6 @@ class Exporter(object):
                 div=divider, ver=TOOL_VERSION, tag=tag.upper(),
                 err=exception, ffmpeg=ffmpeg_ver, tb=tb_str)
         )
-
-    def _validate_playblast_format(self):
-        """Multi-layer diagnostic for .mov playblast format availability.
-
-        Returns:
-            tuple: (pb_format, diagnostics) where pb_format is
-                   "avfoundation", "qt", or None; diagnostics is a
-                   list of human-readable strings.
-        """
-        diag = []
-
-        # Layer 1: Query Maya for available formats
-        available_formats = cmds.playblast(
-            format=True, query=True
-        ) or []
-
-        pb_format = None
-        if "avfoundation" in available_formats:
-            pb_format = "avfoundation"
-            diag.append("Movie format OK (AVFoundation).")
-        elif "qt" in available_formats:
-            pb_format = "qt"
-            diag.append("Movie format OK (QuickTime).")
-        else:
-            diag.append("No .mov movie format detected by Maya.")
-
-        # Layer 2 & 3: Windows-only registry and DLL checks
-        if sys.platform == "win32":
-            qt_info = self._check_quicktime_windows()
-            if qt_info["registry_found"]:
-                ver = qt_info.get("version_str", "unknown")
-                diag.append(
-                    "QuickTime version {} is installed.".format(ver))
-            else:
-                diag.append("QuickTime is NOT installed on this machine.")
-
-            if qt_info["qts_found"]:
-                diag.append("QuickTime core files found on disk.")
-            elif qt_info["registry_found"]:
-                diag.append(
-                    "QuickTime core files are MISSING from disk "
-                    "(incomplete install).")
-
-        return pb_format, diag
-
-    @staticmethod
-    def _check_quicktime_windows():
-        """Check Windows registry and disk for QuickTime installation.
-
-        Returns dict with keys: registry_found, install_dir,
-        version_str, qts_found, qts_path.
-        """
-        info = {
-            "registry_found": False,
-            "install_dir": None,
-            "version_str": None,
-            "qts_found": False,
-            "qts_path": None,
-        }
-        try:
-            import winreg
-        except ImportError:
-            return info
-
-        # Try multiple registry views (32-bit redirect on 64-bit Windows)
-        for access_flag in (
-            winreg.KEY_READ | winreg.KEY_WOW64_32KEY,
-            winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
-            winreg.KEY_READ,
-        ):
-            try:
-                key = winreg.OpenKey(
-                    winreg.HKEY_LOCAL_MACHINE,
-                    r"SOFTWARE\Apple Computer, Inc.\QuickTime",
-                    0, access_flag,
-                )
-                info["registry_found"] = True
-                try:
-                    install_dir, _ = winreg.QueryValueEx(
-                        key, "InstallDir")
-                    info["install_dir"] = install_dir
-                except (FileNotFoundError, OSError):
-                    pass
-                try:
-                    version_raw, _ = winreg.QueryValueEx(
-                        key, "Version")
-                    major = (version_raw >> 24) & 0xFF
-                    minor = (version_raw >> 20) & 0x0F
-                    patch = (version_raw >> 16) & 0x0F
-                    info["version_str"] = "{}.{}.{}".format(
-                        major, minor, patch)
-                except (FileNotFoundError, OSError):
-                    pass
-                winreg.CloseKey(key)
-                break
-            except (FileNotFoundError, OSError):
-                continue
-
-        # Check for QuickTime.qts on disk
-        search_dirs = []
-        if info["install_dir"]:
-            search_dirs.append(info["install_dir"])
-        search_dirs.extend([
-            r"C:\Program Files (x86)\QuickTime",
-            r"C:\Program Files\QuickTime",
-        ])
-        for candidate in search_dirs:
-            qts = os.path.join(candidate, "QTSystem", "QuickTime.qts")
-            if os.path.isfile(qts):
-                info["qts_found"] = True
-                info["qts_path"] = qts
-                if not info["install_dir"]:
-                    info["install_dir"] = candidate
-                break
-
-        return info
 
     @staticmethod
     def _find_ffmpeg():
@@ -4127,8 +4011,11 @@ class Exporter(object):
             src_parent = (cmds.listRelatives(
                 src_xform, parent=True, fullPath=True) or [None])[0]
 
-            # Create base mesh at start frame
+            # Create base mesh at start frame. Every duplicate below
+            # first reads a vertex: duplicate alone copies keyed
+            # .pnts values from the last evaluated frame, not this one.
             cmds.currentTime(start, e=True)
+            cmds.xform(src_xform + ".vtx[0]", query=True, translation=True)
             base_name = self._unique_name(short_name + base_suffix)
             base_mesh = cmds.duplicate(src_xform, rr=True, name=base_name)[0]
             cmds.delete(base_mesh, ch=True)
@@ -4166,6 +4053,8 @@ class Exporter(object):
             # --- Pass 1: create all targets and add to blendShape ---
             for i, f in enumerate(frames):
                 cmds.currentTime(f, e=True)
+                cmds.xform(
+                    src_xform + ".vtx[0]", query=True, translation=True)
 
                 tgt_name = self._unique_name(
                     "{}_f{:04d}".format(short_name, f))
@@ -5287,11 +5176,14 @@ class Exporter(object):
                             continue
                     except Exception:
                         pass
-                    # Nothing feeding inMesh: the points are the
-                    # shape's own and cannot move over time.
-                    if not cmds.listConnections(
-                            shp + ".inMesh", source=True,
-                            destination=False):
+                    # Nothing feeding inMesh or the point tweaks (keyed
+                    # vertices land on .pnts): the points cannot move.
+                    if not (cmds.listConnections(
+                                shp + ".inMesh", source=True,
+                                destination=False)
+                            or cmds.listConnections(
+                                shp + ".pnts", source=True,
+                                destination=False)):
                         break
                     pts = _points(shp)
                     if pts:
@@ -5463,8 +5355,8 @@ class Exporter(object):
                          rig_roots=None):
         """Export a QC playblast.
 
-        Supports H.264 .mov (via QuickTime), PNG image sequence, or
-        H.264 .mp4 (via bundled ffmpeg on Windows).
+        Writes a PNG image sequence (png_mode) or an H.264 .mp4 encoded
+        by ffmpeg (mp4_mode). Callers pass exactly one of the two.
 
         Args:
             camera_track_mode: If True, applies Camera Track viewport
@@ -5488,8 +5380,8 @@ class Exporter(object):
             wireframe_shader_geo: List of geo root transforms (or single
                 node) whose descendant meshes receive the useBackground
                 shader.
-            png_mode: If True, exports PNG image sequence instead of
-                H.264 .mov.  Skips QuickTime validation.
+            png_mode: If True, exports a PNG image sequence (no HUD;
+                Render Preview).
             mp4_mode: If True, playblasts to temp PNG sequence then
                 encodes to H.264 .mp4 via bundled ffmpeg (Windows only).
             mp4_output: Full path to the output .mp4 file.  Required
@@ -5538,10 +5430,6 @@ class Exporter(object):
         original_far_clip = None
         original_grid = None
         original_sel = None
-        original_hud_vis = {}
-        hud_names_to_remove = []
-        original_font_mode = None
-        original_font_size = None
         original_culling = {}
         original_display = None
         original_aa = None
@@ -5575,10 +5463,8 @@ class Exporter(object):
         original_flat_lighting = None
         try:
             try:
-                # Validate format availability
-                pb_format = None
+                # mp4 mode encodes through ffmpeg: fail early without it.
                 if mp4_mode:
-                    pb_format = "image"
                     if not self._find_ffmpeg():
                         if sys.platform == "win32":
                             fix_msg = (
@@ -5612,66 +5498,8 @@ class Exporter(object):
                         )
                         return False
                     self._trace("Checking for ffmpeg...")
-                elif png_mode:
-                    pb_format = "image"
-                    self._trace("Setting up viewport...")
                 else:
-                    pb_format, diag = self._validate_playblast_format()
                     self._trace("Setting up viewport...")
-
-                    if pb_format is None:
-                        # Build a clear, non-technical message
-                        if sys.platform == "win32":
-                            qt_info = self._check_quicktime_windows()
-                            if not qt_info["registry_found"]:
-                                msg = (
-                                    "QuickTime is not installed.\n\n"
-                                    "The QC movie export needs Apple QuickTime "
-                                    "to create .mov files.\n\n"
-                                    "How to fix:\n"
-                                    "  1. Download QuickTime 7.7.9 for Windows "
-                                    "from apple.com\n"
-                                    "  2. Run the installer and make sure "
-                                    "'QuickTime Essentials' is checked\n"
-                                    "  3. Close and reopen Maya")
-                            elif not qt_info["qts_found"]:
-                                msg = (
-                                    "QuickTime is only partially installed.\n\n"
-                                    "Maya found a QuickTime entry on this "
-                                    "machine, but the core files are missing "
-                                    "from disk.\n\n"
-                                    "How to fix:\n"
-                                    "  1. Uninstall QuickTime from "
-                                    "Add/Remove Programs\n"
-                                    "  2. Reinstall QuickTime 7.7.9 for "
-                                    "Windows\n"
-                                    "  3. Close and reopen Maya")
-                            else:
-                                msg = (
-                                    "QuickTime is installed, but Maya cannot "
-                                    "use it.\n\n"
-                                    "The QuickTime files are on disk but Maya "
-                                    "does not see the .mov format.\n\n"
-                                    "How to fix:\n"
-                                    "  1. Close and reopen Maya (this is "
-                                    "required after installing QuickTime)\n"
-                                    "  2. If that doesn't work, uninstall "
-                                    "QuickTime, reinstall it using the "
-                                    "'Full' option, and reopen Maya")
-                        else:
-                            msg = (
-                                "No .mov format is available.\n\n"
-                                "AVFoundation should be built-in on macOS. "
-                                "Go to Windows > Settings/Preferences > "
-                                "Plug-in Manager and check that media "
-                                "plugins are loaded.")
-                        cmds.confirmDialog(
-                            title="Cannot Create QC Movie",
-                            message="Export Genie {}\n\n{}".format(
-                                TOOL_VERSION, msg),
-                            button=["OK"],
-                        )
-                        return False
 
                 # Find a visible model panel for the playblast.
                 model_panel = None
@@ -5794,80 +5622,6 @@ class Exporter(object):
                     sys.stderr.write(
                         LOG_PREFIX + " Rig HUD: {}\n".format(
                             "   ".join(hud_rig_lines)))
-
-                # --- HUD overlay for frame / focal length ---
-                original_hud_vis = {}
-                hud_names_to_remove = []
-                original_font_mode = None
-                original_font_size = None
-
-                if show_hud:
-                    # Bump VP2.0 HUD font to max (24) for readability
-                    try:
-                        original_font_mode = cmds.displayPref(
-                            query=True, fontSettingMode=True)
-                        original_font_size = cmds.displayPref(
-                            query=True, defaultFontSize=True)
-                        cmds.displayPref(fontSettingMode=2,
-                                         defaultFontSize=24)
-                        cmds.refresh(force=True)
-                    except Exception:
-                        pass
-
-                    # Save and hide all existing HUDs
-                    existing_huds = (
-                        cmds.headsUpDisplay(listHeadsUpDisplays=True) or [])
-                    for hud_name in existing_huds:
-                        try:
-                            original_hud_vis[hud_name] = cmds.headsUpDisplay(
-                                hud_name, query=True, visible=True)
-                            cmds.headsUpDisplay(
-                                hud_name, edit=True, visible=False)
-                        except Exception:
-                            pass
-
-                    # Resolve camera shape for focal length
-                    hud_cam_shape = None
-                    if camera:
-                        cam_shapes = cmds.listRelatives(
-                            camera, shapes=True, type="camera") or []
-                        if cam_shapes:
-                            hud_cam_shape = cam_shapes[0]
-
-                    # Frame number HUD (bottom-center)
-                    hud_frame = "ExportGenie_FrameHUD"
-                    if cmds.headsUpDisplay(hud_frame, exists=True):
-                        cmds.headsUpDisplay(hud_frame, remove=True)
-                    cmds.headsUpDisplay(
-                        hud_frame, section=7,
-                        block=cmds.headsUpDisplay(nextFreeBlock=7),
-                        label="",
-                        labelFontSize="large",
-                        dataFontSize="large",
-                        blockSize="large",
-                        command=lambda: int(cmds.currentTime(query=True)),
-                        attachToRefresh=True,
-                    )
-                    hud_names_to_remove.append(hud_frame)
-
-                    # Focal length HUD (bottom-right)
-                    if hud_cam_shape:
-                        hud_fl = "ExportGenie_FocalLengthHUD"
-                        if cmds.headsUpDisplay(hud_fl, exists=True):
-                            cmds.headsUpDisplay(hud_fl, remove=True)
-                        fl_shape = hud_cam_shape
-                        cmds.headsUpDisplay(
-                            hud_fl, section=8,
-                            block=cmds.headsUpDisplay(nextFreeBlock=8),
-                            label="",
-                            labelFontSize="large",
-                            blockSize="large",
-                            command=lambda: "FL {:.1f}".format(
-                                cmds.getAttr(
-                                    fl_shape + ".focalLength")),
-                            attachToRefresh=True,
-                        )
-                        hud_names_to_remove.append(hud_fl)
 
                 # Playblast color management. When render_raw_srgb is True
                 # the Preferences > Color Management > Playblast view
@@ -7159,7 +6913,7 @@ class Exporter(object):
                             wireframe_color=composite_wireframe_color,
                             plate_name=hud_plate_name,
                             rig_lines=hud_rig_lines)
-                    elif mp4_mode:
+                    else:
                         encode_ok = self._encode_composite(
                             plate_dir, plate_base,
                             color_dir, color_base,
@@ -7177,31 +6931,6 @@ class Exporter(object):
                             wireframe_color=composite_wireframe_color,
                             plate_name=hud_plate_name,
                             rig_lines=hud_rig_lines)
-                    else:
-                        # Composite output  -- use .mp4 on macOS for
-                        # reliable ffmpeg encoding; .mov on Windows.
-                        composite_out = file_path
-                        if sys.platform == "darwin":
-                            composite_out = os.path.splitext(
-                                file_path)[0] + ".mp4"
-                        encode_ok = self._encode_composite(
-                            plate_dir, plate_base,
-                            color_dir, color_base,
-                            matte_dir, matte_base,
-                            start_frame, composite_out,
-                            opacity=opacity_01,
-                            show_hud=show_hud,
-                            focal_lengths=hud_focal_lengths,
-                            resolution=hud_resolution,
-                            crown_dir=c_crown_dir,
-                            crown_base=c_crown_base,
-                            wireframe_dir=c_wf_dir,
-                            wireframe_base=c_wf_base,
-                            wireframe_opacity=composite_wireframe_opacity,
-                            wireframe_color=composite_wireframe_color,
-                            plate_name=hud_plate_name,
-                            rig_lines=hud_rig_lines)
-
                     if encode_ok:
                         # Cleanup composite temp dirs
                         if composite_tmp_dir:
@@ -7288,118 +7017,26 @@ class Exporter(object):
                             resolution=hud_resolution,
                             plate_name=hud_plate_name,
                             rig_lines=hud_rig_lines)
-                    elif png_mode:
-                        # Burn HUD into PNG sequence via ffmpeg
-                        out_dir = os.path.dirname(file_path)
-                        if not os.path.exists(out_dir):
-                            os.makedirs(out_dir)
-                        out_base = os.path.basename(file_path)
-                        out_pattern = os.path.join(
-                            out_dir,
-                            out_base + ".%04d.png")
-                        hud_filters = None
-                        if show_hud and self._has_drawtext():
-                            hud_f = self._build_hud_drawtext(
-                                start_frame, hud_focal_lengths,
-                                resolution=hud_resolution,
-                                plate_name=hud_plate_name,
-                                rig_lines=hud_rig_lines)
-                            hud_filters = hud_f.replace(
-                                "[pre_hud]", "").replace(
-                                "[out]", "")
-                        ffmpeg_path = self._find_ffmpeg()
-                        if ffmpeg_path and hud_filters:
-                            in_pattern = os.path.join(
-                                ct_tmp,
-                                ct_tmp_base + ".%04d.png")
-                            cmd = [
-                                ffmpeg_path, "-y",
-                                "-framerate", str(self._get_fps()),
-                                "-start_number",
-                                str(int(start_frame)),
-                                "-i", in_pattern,
-                            ]
-                            if sys.platform == "win32":
-                                import tempfile as _tf2
-                                fd, sp = _tf2.mkstemp(
-                                    suffix=".txt",
-                                    prefix="ffmpeg_vf_")
-                                try:
-                                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                                        fh.write(hud_filters)
-                                    cmd.extend([
-                                        "-filter_script:v", sp])
-                                    cmd.extend([
-                                        "-start_number",
-                                        str(int(start_frame)),
-                                        out_pattern])
-                                    subprocess.run(
-                                        cmd,
-                                        stdin=subprocess.DEVNULL,
-                                        capture_output=True,
-                                        text=True,
-                                        timeout=self._encode_timeout(
-                                            end_frame - start_frame + 1),
-                                        creationflags=getattr(
-                                            subprocess,
-                                            "CREATE_NO_WINDOW",
-                                            0))
-                                finally:
-                                    try:
-                                        os.remove(sp)
-                                    except Exception:
-                                        pass
-                            else:
-                                cmd.extend(["-vf", hud_filters])
-                                cmd.extend([
-                                    "-start_number",
-                                    str(int(start_frame)),
-                                    out_pattern])
-                                subprocess.run(
-                                    cmd,
-                                    stdin=subprocess.DEVNULL,
-                                    capture_output=True,
-                                    text=True,
-                                    timeout=self._encode_timeout(
-                                        end_frame - start_frame + 1),
-                                    creationflags=getattr(
-                                        subprocess,
-                                        "CREATE_NO_WINDOW", 0))
-                            encode_ok = True
-                        else:
-                            # No ffmpeg or no HUD  -- just copy PNGs
-                            import shutil
-                            out_dir2 = os.path.dirname(file_path)
-                            if not os.path.exists(out_dir2):
-                                os.makedirs(out_dir2)
-                            for f in sorted(os.listdir(ct_tmp)):
-                                if f.endswith(".png"):
-                                    src = os.path.join(ct_tmp, f)
-                                    dst_name = f.replace(
-                                        ct_tmp_base,
-                                        os.path.basename(file_path))
-                                    dst = os.path.join(
-                                        out_dir2, dst_name)
-                                    # move: same-filesystem rename
-                                    # instead of rewriting every byte
-                                    # (sources are deleted afterwards
-                                    # anyway)
-                                    shutil.move(src, dst)
-                            encode_ok = True
                     else:
-                        # .mov / default  -- encode to mp4 via ffmpeg
-                        ct_output = file_path
-                        if sys.platform == "darwin":
-                            ct_output = os.path.splitext(
-                                file_path)[0] + ".mp4"
-                        encode_ok = self._encode_mp4(
-                            ct_tmp, ct_tmp_base, start_frame,
-                            ct_output,
-                            show_hud=show_hud,
-                            focal_lengths=hud_focal_lengths,
-                            resolution=hud_resolution,
-                            plate_name=hud_plate_name,
-                            rig_lines=hud_rig_lines)
+                        # png_mode: move the PNGs to the output name
+                        import shutil
+                        out_dir2 = os.path.dirname(file_path)
+                        if not os.path.exists(out_dir2):
+                            os.makedirs(out_dir2)
+                        for f in sorted(os.listdir(ct_tmp)):
+                            if f.endswith(".png"):
+                                src = os.path.join(ct_tmp, f)
+                                dst_name = f.replace(
+                                    ct_tmp_base,
+                                    os.path.basename(file_path))
+                                dst = os.path.join(
+                                    out_dir2, dst_name)
+                                # move: same-filesystem rename
+                                # instead of rewriting every byte
+                                # (sources are deleted afterwards
+                                # anyway)
+                                shutil.move(src, dst)
+                        encode_ok = True
                     if encode_ok:
                         self._cleanup_temp_pngs(ct_tmp)
                         # Camera Track routes through a system
@@ -7660,32 +7297,6 @@ class Exporter(object):
                 if original_sel:
                     try:
                         cmds.select(original_sel, replace=True)
-                    except Exception:
-                        pass
-                # --- HUD overlay cleanup ---
-                for hud_name in hud_names_to_remove:
-                    try:
-                        if cmds.headsUpDisplay(hud_name, exists=True):
-                            cmds.headsUpDisplay(hud_name, remove=True)
-                    except Exception:
-                        pass
-                for hud_name, was_visible in original_hud_vis.items():
-                    try:
-                        if cmds.headsUpDisplay(hud_name, exists=True):
-                            cmds.headsUpDisplay(
-                                hud_name, edit=True,
-                                visible=was_visible)
-                    except Exception:
-                        pass
-                # Restore VP2.0 font settings
-                if original_font_mode is not None:
-                    try:
-                        kwargs = {
-                            "fontSettingMode": original_font_mode}
-                        if original_font_size is not None:
-                            kwargs["defaultFontSize"] = (
-                                original_font_size)
-                        cmds.displayPref(**kwargs)
                     except Exception:
                         pass
                 # Playblast colour management is intentionally NOT
@@ -9089,33 +8700,6 @@ class Exporter(object):
     def _jsx_helpers():
         """Generate JSX helper functions."""
         lines = []
-        lines.append("function findComp(nm) {")
-        lines.append("    var i, n, prjitm;")
-        lines.append("")
-        lines.append("    prjitm = app.project.items;")
-        lines.append("    n = prjitm.length;")
-        lines.append("    for (i = 1; i <= n; i++) {")
-        lines.append("        if (prjitm[i].name == nm)")
-        lines.append("            return prjitm[i];")
-        lines.append("    }")
-        lines.append("    return null;")
-        lines.append("}")
-        lines.append("")
-        lines.append("function firstComp() {")
-        lines.append("    var i, n, prjitm;")
-        lines.append("")
-        lines.append("    if (app.project.activeItem.typeName == \"Composition\")")
-        lines.append("        return app.project.activeItem;")
-        lines.append("")
-        lines.append("    prjitm = app.project.items;")
-        lines.append("    n = prjitm.length;")
-        lines.append("    for (i = 1; i <= n; i++) {")
-        lines.append("        if (prjitm[i].typeName == \"Composition\")")
-        lines.append("            return prjitm[i];")
-        lines.append("    }")
-        lines.append("    return null;")
-        lines.append("}")
-        lines.append("")
         lines.append("function deselectAll(items) {")
         lines.append("    var i, itm;")
         lines.append("")
@@ -9920,24 +9504,6 @@ class Exporter(object):
             cmds.displayPref(displayGradient=gradient)
         except Exception:
             pass
-
-    @staticmethod
-    def _plate_name_from_path(path):
-        """Return the plate's basename with directory, frame-padding
-        token, and extension stripped.
-
-        Examples::
-            '/foo/SHOT_pl01_raw_v01_%04d.exr' -> 'SHOT_pl01_raw_v01'
-            '/foo/SHOT_pl01_raw_v01.####.exr' -> 'SHOT_pl01_raw_v01'
-            '/foo/SHOT_pl01_cam_v02.mp4'      -> 'SHOT_pl01_cam_v02'
-        """
-        if not path:
-            return ""
-        stem, _ = os.path.splitext(os.path.basename(path))
-        # Strip trailing padding tokens: _%04d, .####, _####, .%04d, etc.
-        stem = re.sub(r'[._]?%\d+d$', '', stem)
-        stem = re.sub(r'[._]?#+$', '', stem)
-        return stem
 
     @staticmethod
     def _get_image_plane_transforms(camera):
@@ -11460,8 +11026,7 @@ class Exporter(object):
                 stmap_undistort or stmap_redistort)
             if has_lens_distortion:
                 ae_dir = os.path.dirname(os.path.abspath(jsx_path))
-                # "<base>_afterEffects_v04" carries the version; the
-                # prePro3d folder above it is unversioned.
+                # "<base>_afterEffects_v04" carries the version.
                 _, v_str = VersionParser.parse_folder_name(
                     os.path.basename(ae_dir))
                 mw_jsx = self._export_mesh_warp_presets(
@@ -12927,7 +12492,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         # Progress tracking
         self._progress_total = 1
         self._progress_done = 0
-        self._last_export_tab = TAB_CAMERA_TRACK
         # Scene jobs
         self._scene_jobs = []
 
@@ -13012,7 +12576,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         self.tab_widget.addTab(self._build_matchmove_tab(), "Matchmove")
         self.tab_widget.addTab(self._build_face_track_tab(), "Face Track")
         self.tab_widget.addTab(self._build_playblast_tab(), "Playblast Settings")
-        self.tab_widget.currentChanged.connect(self._on_tab_changed)
         self._content_layout.addWidget(self.tab_widget)
 
         self._build_frame_range()
@@ -13071,6 +12634,8 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         lbl.setFixedWidth(40)
         path_row.addWidget(lbl)
         self.export_root_field = QLineEdit()
+        self.export_root_field.setPlaceholderText(
+            "Shot folder, e.g. Publish_07/INCA3002")
         self.export_root_field.setToolTip(
             "Root directory for all exported files")
         path_row.addWidget(self.export_root_field, 2)
@@ -13087,9 +12652,10 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         name_row.addWidget(nlbl)
         self.export_name_field = QLineEdit()
         self.export_name_field.setToolTip(
-            "Shot folder under the export root: <shot>_<plate>_prePro3d, "
-            "built from the scene file name. Each product's files carry "
-            "the scene's version (e.g. _cam_v04).")
+            "Shot folder under the export root: "
+            "_prePro_3D/<shot>_<plate>_prePro_3D, built from the scene "
+            "file name. Each product gets its own versioned folder "
+            "inside it (e.g. <shot>_<plate>_cam_v04).")
         self.export_name_field.setReadOnly(True)
         name_row.addWidget(self.export_name_field, 2)
         layout.addLayout(name_row)
@@ -14607,24 +14173,16 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
     # Tab Helpers
     # ------------------------------------------------------------------
 
-    def _on_tab_changed(self, index):
-        if index < 3:
-            self._last_export_tab = [
-                TAB_CAMERA_TRACK, TAB_MATCHMOVE, TAB_FACE_TRACK][index]
-
     def _get_active_tab(self):
         """Return the active export tab identifier, or None if the
         user is on the Playblast Settings tab (which has no export
         context of its own)."""
         idx = self.tab_widget.currentIndex()
         if idx == 0:
-            self._last_export_tab = TAB_CAMERA_TRACK
             return TAB_CAMERA_TRACK
         elif idx == 1:
-            self._last_export_tab = TAB_MATCHMOVE
             return TAB_MATCHMOVE
         elif idx == 2:
-            self._last_export_tab = TAB_FACE_TRACK
             return TAB_FACE_TRACK
         return None
 
@@ -14788,42 +14346,11 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             self.start_frame_spin.setValue(first_frame)
             self.end_frame_spin.setValue(last_frame)
 
-    def _load_selection(self, tab_prefix, role):
-        """Load the current viewport selection into the appropriate field."""
-        if tab_prefix == "ct":
-            first_cam = (self.ct_camera_entries[0]["field"]
-                         if self.ct_camera_entries else None)
-            field_map = {"camera": first_cam}
-        elif tab_prefix == "ft":
-            first_ft_cam = (self.ft_camera_entries[0]["field"]
-                            if self.ft_camera_entries else None)
-            first_ft_sg = (self.ft_static_geo_entries[0]["field"]
-                           if self.ft_static_geo_entries else None)
-            field_map = {
-                "camera": first_ft_cam,
-                "proxy": first_ft_sg,
-            }
-        else:
-            first_mm_cam = (self.mm_camera_entries[0]["field"]
-                            if self.mm_camera_entries else None)
-            field_map = {"camera": first_mm_cam}
-
-        target_field = field_map.get(role)
-        if not target_field:
-            return
-        self._load_selection_into(target_field, role)
-
     def _set_timeline_range(self):
         start = cmds.playbackOptions(query=True, animationStartTime=True)
         end = cmds.playbackOptions(query=True, animationEndTime=True)
         self.start_frame_spin.setValue(int(start))
         self.end_frame_spin.setValue(int(end))
-
-    def _on_tpose_toggled(self, checked):
-        pass
-
-    def _on_tpose_frame_changed(self, value):
-        pass
 
     def _refresh_scene_info(self):
         # Guard against C++ widget already deleted (scriptJob can
@@ -14838,12 +14365,11 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             scene_short = os.path.basename(scene_path)
             self.scene_info_label.setText("Scene: " + scene_short)
             _, _, folder_name = self._export_naming()
-            self.export_name_field.setText(folder_name)
-            self.export_root_field.setPlaceholderText(folder_name)
+            self.export_name_field.setText(
+                FolderManager.shot_dir("", folder_name))
         else:
             self.scene_info_label.setText("Scene: (unsaved scene)")
             self.export_name_field.setText("")
-            self.export_root_field.setPlaceholderText("")
 
     def _log(self, message):
         self.log_field.append(message)
@@ -15394,9 +14920,9 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
     def _export_naming():
         """Return (scene_base, version_str, folder_name) for the open scene.
 
-        Pre Pro 3d publishing: one unversioned "<shot>_<plate>_prePro3d"
-        folder per shot, with each product (cam / charMM / KTHead)
-        versioned in its own file names. The version comes from the
+        Pre Pro 3d publishing: one unversioned "<shot>_<plate>_prePro_3D"
+        folder per shot (under _prePro_3D), with each product (cam /
+        charMM / KTHead) in its own versioned folder inside it. The version comes from the
         scene file name, e.g. "TABL0011_pl01_cam_v04.ma" -> v04.
         version_str is None when the scene name has no _v## version.
         """
@@ -15787,31 +15313,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     "Name collision: A node named 'cam_main' already "
                     "exists. The camera will be renamed to 'cam_main' "
                     "during export, which would conflict.")
-
-    @staticmethod
-    def _check_obj_name_collisions(errors, geo_root, camera):
-        children = cmds.listRelatives(
-            geo_root, children=True, type="transform") or []
-        if not children:
-            return
-        if camera:
-            children = [
-                c for c in children
-                if not Exporter._is_descendant_of(camera, c)]
-        children = [
-            c for c in children
-            if "chisels" not in c.lower()
-            and "nulls" not in c.lower()]
-        name_count = {}
-        for c in children:
-            short = c.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
-            name_count.setdefault(short, []).append(c)
-        for short, nodes in name_count.items():
-            if len(nodes) > 1:
-                errors.append(
-                    "Name collision: Multiple geo children share the "
-                    "name '{}'. OBJ files would overwrite each other. "
-                    "Please rename them to be unique.".format(short))
 
     # ------------------------------------------------------------------
     # Export Orchestration
@@ -16254,17 +15755,14 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         # Burn-in names the product, e.g. "SHOT_pl01_cam_v04".
         shot_label = "{}_cam_{}".format(scene_base, version_str)
 
-        FolderManager.resolve_versioned_dir(
-            export_root, scene_base, version_str)
-        main_dir = os.path.join(export_root, folder_name)
-        FolderManager.resolve_ae_dir(main_dir, scene_base, version_str)
+        main_dir = FolderManager.product_dir(
+            export_root, folder_name, scene_base, "cam", version_str)
 
         self._log("Exporting to: {}".format(main_dir))
 
         exporter = Exporter(
             self._log, keep_clip=self.pb_bypass_clip_cb.isChecked())
         results = {}
-        all_paths = {}
 
         total_formats = sum(
             [do_ma, do_fbx, do_abc, do_usd, do_mov, do_array, do_nk])
@@ -16464,7 +15962,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     export_root, scene_base, version_str, geo_children,
                     folder_name=folder_name)
                 FolderManager.ensure_ae_directories(ae_paths)
-                all_paths["jsx"] = ae_paths["jsx"]
                 self._advance_progress()
 
                 self._log("Exporting JSX + OBJ...")
@@ -16482,7 +15979,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     export_root, scene_base, version_str, tag="cam",
                     folder_name=folder_name)
                 FolderManager.ensure_directories({"ma": paths["ma"]})
-                all_paths["ma"] = paths["ma"]
                 self._log("Exporting MA...")
                 results["ma"] = exporter.export_ma(
                     paths["ma"], primary_camera,
@@ -16496,7 +15992,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     export_root, scene_base, version_str, tag="cam",
                     folder_name=folder_name)
                 FolderManager.ensure_directories({"fbx": paths["fbx"]})
-                all_paths["fbx"] = paths["fbx"]
                 self._log("Exporting FBX...")
                 results["fbx"] = exporter.export_fbx(
                     paths["fbx"], primary_camera,
@@ -16510,7 +16005,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     export_root, scene_base, version_str, tag="cam",
                     folder_name=folder_name)
                 FolderManager.ensure_directories({"abc": paths["abc"]})
-                all_paths["abc"] = paths["abc"]
                 self._log("Exporting ABC...")
                 results["abc"] = exporter.export_abc(
                     paths["abc"], primary_camera,
@@ -16525,7 +16019,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     export_root, scene_base, version_str, tag="cam",
                     folder_name=folder_name)
                 FolderManager.ensure_directories({"usd": paths["usd"]})
-                all_paths["usd"] = paths["usd"]
                 self._log("Exporting USD...")
                 results["usd"] = exporter.export_usd(
                     paths["usd"], primary_camera,
@@ -16538,28 +16031,14 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                 paths = FolderManager.build_export_paths(
                     export_root, scene_base, version_str, tag="cam",
                     folder_name=folder_name)
-                png_mode = False
-                mp4_mode = True
                 if not Exporter._find_ffmpeg():
                     self._log(
                         "Playblast skipped -- ffmpeg not found.")
                     results["mov"] = False
                 else:
-                    if mp4_mode:
-                        pb_path = paths["mp4_tmp_file"]
-                        if not os.path.exists(paths["mp4_tmp_dir"]):
-                            os.makedirs(paths["mp4_tmp_dir"])
-                        all_paths["mov"] = paths["mp4"]
-                    elif png_mode:
-                        pb_path = paths["png_file"]
-                        if not os.path.exists(paths["png_dir"]):
-                            os.makedirs(paths["png_dir"])
-                        all_paths["mov"] = paths["png_dir"]
-                    else:
-                        pb_path = paths["mov"]
-                        FolderManager.ensure_directories(
-                            {"mov": paths["mov"]})
-                        all_paths["mov"] = paths["mov"]
+                    pb_path = paths["mp4_tmp_file"]
+                    if not os.path.exists(paths["mp4_tmp_dir"]):
+                        os.makedirs(paths["mp4_tmp_dir"])
                     self._log("Exporting Playblast...")
                     raw_pb = self.pb_raw_playblast_cb.isChecked()
                     custom_vt = self.pb_custom_vt_cb.isChecked()
@@ -16576,7 +16055,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                         wireframe_shader=wf_shader,
                         wireframe_shader_geo=geo_roots,
                         msaa_16=aa16, far_clip=far_clip,
-                        png_mode=png_mode, mp4_mode=mp4_mode,
+                        mp4_mode=True,
                         mp4_output=paths.get("mp4"),
                         show_hud=show_hud,
                         shot_name=shot_label)
@@ -16599,8 +16078,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                                 WITNESS_STANDOFF_GEO_KEYWORDS),
                             auto_place=(
                                 self.pb_auto_qc_cam_cb.isChecked())))
-                    if results["witness"]:
-                        all_paths["witness"] = paths["mp4_witness"]
                     self._log_result("Witness Playblast",
                                      results["witness"])
                 self._advance_progress()
@@ -16617,8 +16094,6 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     shot_name=shot_label,
                     geo_nodes=geo_roots + obj_tracks,
                     hide_domes=confirmed_domes)
-                if results["array"]:
-                    all_paths["array"] = paths["mp4_array"]
                 self._log_result("Array Cam Playblast", results["array"])
                 self._advance_progress()
             if do_nk:
@@ -16753,14 +16228,12 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     ud_plate_dims=ud_dims,
                     alembic_geo_paths=abc_geo_paths,
                     stmaps_3de=stmaps_3de)
-                if results["nk"]:
-                    all_paths["nk"] = nk_path
                 self._log_result("Nuke", results["nk"])
                 self._advance_progress()
         finally:
             self._restore_scene_snapshot()
 
-        self._finish_export(results, all_paths, original_sel)
+        self._finish_export(results, original_sel)
 
     def _export_matchmove(self):
         errors, warnings = self._validate_matchmove()
@@ -16846,16 +16319,12 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         # Burn-in names the product, e.g. "SHOT_pl01_charMM_v04".
         shot_label = "{}_charMM_{}".format(scene_base, version_str)
 
-        FolderManager.resolve_versioned_dir(
-            export_root, scene_base, version_str)
-
         paths = FolderManager.build_export_paths(
             export_root, scene_base, version_str, tag="charMM",
             folder_name=folder_name)
         FolderManager.ensure_directories(
             {k: v for k, v in paths.items()
-             if k not in ("png_dir", "png_file",
-                          "mp4_tmp_dir", "mp4_tmp_file",
+             if k not in ("mp4_tmp_dir", "mp4_tmp_file",
                           "composite_tmp", "composite_plate",
                           "composite_color", "composite_matte",
                           "composite_crown", "mp4_array_tmp_file",
@@ -17059,23 +16528,14 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                             "See Script Editor.")
 
             if do_mov:
-                png_mode = False
-                mp4_mode = True
                 if not Exporter._find_ffmpeg():
                     self._log(
                         "Playblast skipped -- ffmpeg not found.")
                     results["mov"] = False
                 else:
-                    if mp4_mode:
-                        pb_path = paths["mp4_tmp_file"]
-                        if not os.path.exists(paths["mp4_tmp_dir"]):
-                            os.makedirs(paths["mp4_tmp_dir"])
-                    elif png_mode:
-                        pb_path = paths["png_file"]
-                        if not os.path.exists(paths["png_dir"]):
-                            os.makedirs(paths["png_dir"])
-                    else:
-                        pb_path = paths["mov"]
+                    pb_path = paths["mp4_tmp_file"]
+                    if not os.path.exists(paths["mp4_tmp_dir"]):
+                        os.makedirs(paths["mp4_tmp_dir"])
                     self._log("Exporting Playblast...")
                     raw_pb = self.pb_raw_playblast_cb.isChecked()
                     custom_vt = self.pb_custom_vt_cb.isChecked()
@@ -17106,7 +16566,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                         render_raw_srgb=not custom_vt,
                         msaa_16=aa16, motion_blur=mb,
                         far_clip=far_clip,
-                        png_mode=png_mode, mp4_mode=mp4_mode,
+                        mp4_mode=True,
                         mp4_output=paths.get("mp4"),
                         show_hud=show_hud,
                         composite_plate_path=paths.get(
@@ -17248,7 +16708,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         finally:
             self._restore_scene_snapshot()
 
-        self._finish_export(results, paths, original_sel)
+        self._finish_export(results, original_sel)
 
     def _export_face_track(self):
         errors, warnings = self._validate_face_track()
@@ -17321,16 +16781,12 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
         # Burn-in names the product, e.g. "SHOT_pl01_KTHead_v04".
         shot_label = "{}_KTHead_{}".format(scene_base, version_str)
 
-        FolderManager.resolve_versioned_dir(
-            export_root, scene_base, version_str)
-
         paths = FolderManager.build_export_paths(
             export_root, scene_base, version_str, tag="KTHead",
             folder_name=folder_name)
         FolderManager.ensure_directories(
             {k: v for k, v in paths.items()
-             if k not in ("png_dir", "png_file",
-                          "mp4_tmp_dir", "mp4_tmp_file",
+             if k not in ("mp4_tmp_dir", "mp4_tmp_file",
                           "composite_tmp", "composite_plate",
                           "composite_color", "composite_matte",
                           "composite_crown", "mp4_array_tmp_file",
@@ -17372,22 +16828,14 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
             # prep is destructive, so each of them reopens from this
             # file (or the camera-baked copy below). The artist's own
             # scene comes back from the snapshot restore in the finally.
+            # Always saved: _take_scene_snapshot above refuses an
+            # unsaved scene.
             scene_path = cmds.file(
                 query=True, sceneName=True)
-            if scene_path and (do_ma or do_usd or do_fbx):
+            if do_ma or do_usd or do_fbx:
                 tmp_scene, d = self._export_scene_copy(
                     scene_path, "ft")
                 ft_temp.append(d or tmp_scene)
-            elif do_ma or do_usd or do_fbx:
-                self._log(
-                    "Scene must be saved before "
-                    "MA/USD/FBX export.")
-                if do_ma:
-                    results["ma"] = False
-                if do_usd:
-                    results["usd"] = False
-                if do_fbx:
-                    results["fbx"] = False
 
             # ---- Bake Alembic camera ----
             cam_bake_ran = False
@@ -17539,23 +16987,14 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                         .format(len(geo_to_bake)))
 
             if do_mov:
-                png_mode = False
-                mp4_mode = True
                 if not Exporter._find_ffmpeg():
                     self._log(
                         "Playblast skipped -- ffmpeg not found.")
                     results["mov"] = False
                 else:
-                    if mp4_mode:
-                        pb_path = paths["mp4_tmp_file"]
-                        if not os.path.exists(paths["mp4_tmp_dir"]):
-                            os.makedirs(paths["mp4_tmp_dir"])
-                    elif png_mode:
-                        pb_path = paths["png_file"]
-                        if not os.path.exists(paths["png_dir"]):
-                            os.makedirs(paths["png_dir"])
-                    else:
-                        pb_path = paths["mov"]
+                    pb_path = paths["mp4_tmp_file"]
+                    if not os.path.exists(paths["mp4_tmp_dir"]):
+                        os.makedirs(paths["mp4_tmp_dir"])
                     self._log("Exporting Playblast...")
                     raw_pb = self.pb_raw_playblast_cb.isChecked()
                     custom_vt = self.pb_custom_vt_cb.isChecked()
@@ -17582,7 +17021,7 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                         render_raw_srgb=not custom_vt,
                         msaa_16=aa16, motion_blur=mb,
                         far_clip=far_clip,
-                        png_mode=png_mode, mp4_mode=mp4_mode,
+                        mp4_mode=True,
                         mp4_output=paths.get("mp4"),
                         show_hud=show_hud,
                         composite_plate_path=paths.get(
@@ -17861,9 +17300,9 @@ class ExportGenieWidget(MayaQWidgetDockableMixin, QWidget):
                     except OSError:
                         pass
 
-        self._finish_export(results, paths, original_sel)
+        self._finish_export(results, original_sel)
 
-    def _finish_export(self, results, paths, original_sel):
+    def _finish_export(self, results, original_sel):
         self._hide_progress()
 
         if original_sel:

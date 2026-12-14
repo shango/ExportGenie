@@ -147,7 +147,7 @@ Restart Maya, open a fresh scene, drag the new `ExportGenie.py` into the viewpor
 
 ### Export Directory and Naming
 - Browse to set your export root directory
-- **Export Folder** is one unversioned folder per shot, `{shot}_{plate}_prePro3d`, built from the scene filename (display only)
+- **Export Folder** is one unversioned folder per shot, `_prePro_3D/{shot}_{plate}_prePro_3D`, built from the scene filename (display only)
 - The version comes from the scene filename: `SHOT001_pl01_cam_v03.ma` exports `SHOT001_pl01_cam_v03.*`. A scene name without `_v##` is blocked
 - Each product carries its own name and version: `cam` (Camera Track), `charMM` (Matchmove), `KTHead` (Face Track)
 
@@ -156,7 +156,7 @@ Restart Maya, open a fresh scene, drag the new `ExportGenie.py` into the viewpor
 - **FBX (.fbx)** - All animation baked (joints, IK controls, constraints), skins and blend shapes preserved, UE5-ready settings
 - **Alembic (.abc)** - World space, UVs included (Camera Track and Matchmove tabs)
 - **After Effects (.jsx + .obj)** - Rebuilds the 3D scene in AE with camera, geo, tracking nulls, and source footage (Camera Track only)
-- **Playblast QC (.mov, .png, or .mp4)** - 1920x1080 through the shot camera with frame counter and focal length overlay
+- **Playblast QC (H.264 .mp4)** - 1920x1080 through the shot camera with frame counter and focal length overlay
 
 ### Viewport Settings (QC Playblast)
 
@@ -199,22 +199,26 @@ Required plugins (`fbxmaya`, `AbcExport`, `objExport`) are auto-loaded when need
 
 ## Output Folder Structure
 
-All three tabs export into the same shot folder, `<export_root>/<shot>_<plate>_prePro3d/`. Each product is versioned in its own file names:
+Pick the shot folder (e.g. `Publish_07/INCA3002`) as the export root. Export Genie writes into `_prePro_3D/<shot>_<plate>_prePro_3D/` under it, creating either folder only if it is missing and leaving anything already there alone (`_wip/`, `_old/`, STMaps, other versions). If you pick the `_prePro_3D` folder or the `<shot>_<plate>_prePro_3D` folder itself as the root, it is not doubled. Each product gets its own versioned folder:
 
 ```
 <export_root>/
-  <shot>_<plate>_prePro3d/
-    <shot>_<plate>_cam_v01.ma / .fbx / .abc / .usd / .nk
-    <shot>_<plate>_cam_v01.mp4          main playblast
-    <shot>_<plate>_cam_v01_qc.mp4       QC side view
-    <shot>_<plate>_cam_v01_array.mp4    Array Cam
-    <shot>_<plate>_afterEffects_v01/
-      <shot>_<plate>_ae_v01.jsx
-      <shot>_<plate>_<geo>_v01.obj
-    <shot>_<plate>_charMM_v01.ma / .fbx / .abc
-    <shot>_<plate>_charMM_v01.mp4
-    <shot>_<plate>_charMM_v01_qc.mp4
-    <shot>_<plate>_KTHead_v01.ma / .fbx / .abc / .usd
-    <shot>_<plate>_KTHead_v01.mp4
-    <shot>_<plate>_KTHead_v01_qc.mp4
+  _prePro_3D/
+    <shot>_<plate>_prePro_3D/
+      <shot>_<plate>_cam_v01/
+        <shot>_<plate>_cam_v01.ma / .fbx / .abc / .usd / .nk
+        <shot>_<plate>_cam_v01.mp4          main playblast
+        <shot>_<plate>_cam_v01_qc.mp4       QC side view
+        <shot>_<plate>_cam_v01_array.mp4    Array Cam
+        <shot>_<plate>_afterEffects_v01/
+          <shot>_<plate>_ae_v01.jsx
+          <shot>_<plate>_<geo>_v01.obj
+      <shot>_<plate>_charMM_v01/
+        <shot>_<plate>_charMM_v01.ma / .fbx / .abc
+        <shot>_<plate>_charMM_v01.mp4
+        <shot>_<plate>_charMM_v01_qc.mp4
+      <shot>_<plate>_KTHead_v01/
+        <shot>_<plate>_KTHead_v01.ma / .fbx / .abc / .usd
+        <shot>_<plate>_KTHead_v01.mp4
+        <shot>_<plate>_KTHead_v01_qc.mp4
 ```
