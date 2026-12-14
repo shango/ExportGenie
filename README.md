@@ -1,6 +1,6 @@
 # Export Genie
 
-**Version v13** - Maya 2025+ / Windows & macOS
+**Version v25_beta-2** - Maya 2025+ / Windows & macOS
 
 One-click export from Maya to .ma, .fbx, .abc, .jsx, and playblast QC. Three tabs for three workflows: Camera Track, Matchmove, and Face Track.
 
